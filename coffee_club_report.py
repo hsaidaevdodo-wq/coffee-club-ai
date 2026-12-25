@@ -76,6 +76,7 @@ def query_sales(date, end, org_id, token, groups, fields):
 
 
 def sales(date, org_id, token):
+    day = date.isoformat()
     rows = query_sales(date, date, org_id, token, ['OpenDate.Typed'],
                        ['DishDiscountSumInt', 'DishAmountInt'])
     if not rows:
