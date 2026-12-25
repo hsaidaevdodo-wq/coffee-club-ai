@@ -255,11 +255,11 @@ def compare_period(end, month, org, token):
 def channel(value):
     label = ' '.join(str(value or '').split())
     low = label.casefold()
-    if any(w in low for w in ('самовывоз', 'навынос', 'с собой', 'pickup', 'pick-up', 'takeaway', 'byclient')):
+    if any(w in low for w in ('самовывоз', 'навынос', 'с собой', 'pickup', 'pick-up', 'pick up', 'takeaway', 'take-out', 'takeout', 'byclient')):
         return 'Самовывоз'
     if any(w in low for w in ('доставк', 'курьер', 'delivery', 'courier')):
         return 'Доставка'
-    if low in ('зал', 'в зале', 'в зал', 'в ресторане', 'обслуживание в зале', 'dine-in', 'dinein'):
+    if low in ('зал', 'в зале', 'в зал', 'в ресторане', 'обслуживание в зале', 'dine-in', 'dinein', 'dine-in order', 'заказ в зале'):
         return 'Зал'
     return 'Уточнить: ' + (label[:45] or 'без типа')
 
@@ -292,6 +292,8 @@ def breakdown(end, org, token, hours):
     else:
         for k in ('Зал', 'Доставка', 'Самовывоз'):
             result.append(k + ' · ' + (summary(data[k]) if k in data else 'нет отдельных данных'))
+        if any(str(r.get(name)).casefold() == 'dine-in order' for r in rows):
+            result.append('Тип Dine-In Order учтён как зал. Если на кассе так же пробивают заказы с собой, разделить их по типу нельзя.')
         result.extend(k + ' · ' + summary(p) for k,p in data.items() if k.startswith('Уточнить'))
     result.append('Итого · ' + summary(reference))
     return '\n'.join(result)
