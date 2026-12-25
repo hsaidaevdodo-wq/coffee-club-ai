@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from threading import Lock
 from zoneinfo import ZoneInfo
 
-from coffee_club_report import IIKO, api, period_report
+from coffee_club_report import IIKO, api, period_report, analytics
 
 
 def setting(key):
@@ -24,7 +24,10 @@ ORG = setting('IIKO_ORG_ID')
 MOSCOW = ZoneInfo('Europe/Moscow')
 SECRET = hmac.digest(BOT.encode(), b'coffee-club-webhook-v1', 'sha256').hex()
 BUTTONS = [['📊 Сегодня', '📈 Вчера'], ['📅 Неделя', '🗓 Месяц'], ['🏆 Топ-10 за месяц']]
-MENU = 'Выбери период. Неделя — с понедельника, месяц — с первого числа. В каждом отчёте есть топ продаж. Время московское. Утренний отчёт приходит в 09:00.'
+BUTTONS += [['Часы', 'Каналы'], ['Сравнение', 'Рекомендации']]
+EXTRA = {'часы': '/hours', 'каналы': '/channels', 'сравнение': '/compare', 'рекомендации': '/tips'}
+MENU = ('Неделя — с понедельника, месяц — с первого числа по сегодня. Часы, каналы и рекомендации — за вчера. '
+        'Сравнение — одинаковое число завершённых дней недели и месяца с предыдущими периодами. Утренний отчёт в 09:00 МСК.')
 recent = deque(maxlen=256)
 lock = Lock()
 
@@ -42,7 +45,10 @@ def answer(text):
     last = datetime.now(MOSCOW).date()
     current = True
     top = False
-    if command in ('/today', 'сегодня', '📊'):
+    command = EXTRA.get(command, command)
+    if command in EXTRA.values():
+        last -= timedelta(days=1)
+    elif command in ('/today', 'сегодня', '📊'):
         first = last
     elif command in ('/yesterday', '/report', 'вчера', '📈'):
         last -= timedelta(days=1)
@@ -64,6 +70,8 @@ def answer(text):
             'apiKey': setting('IIKO_API_KEY')}, stage='iiko auth')['token']
         if not token:
             raise ValueError()
+        if command in EXTRA.values():
+            return analytics(command, last, ORG, token)
         return period_report(first, last, ORG, token, current=current, top_only=top)
     except Exception as error:
         print('Report unavailable:', type(error).__name__, flush=True)
@@ -129,7 +137,11 @@ def configure():
         {'command': 'yesterday', 'description': 'Отчёт за вчера'},
         {'command': 'week', 'description': 'С понедельника по сегодня'},
         {'command': 'month', 'description': 'С первого числа по сегодня'},
-        {'command': 'top', 'description': 'Топ-10 за текущий месяц'}])
+        {'command': 'top', 'description': 'Топ-10 за текущий месяц'},
+        {'command': 'hours', 'description': 'Продажи по часам за вчера'},
+        {'command': 'channels', 'description': 'Каналы продаж за вчера'},
+        {'command': 'compare', 'description': 'Динамика за неделю и месяц'},
+        {'command': 'tips', 'description': 'Рекомендации по итогам вчерашнего дня'}])
     telegram('setWebhook', url=url, secret_token=SECRET, max_connections=1,
              allowed_updates=['message'])
     print('Webhook configured', flush=True)
