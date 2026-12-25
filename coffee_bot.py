@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from threading import Lock
 from zoneinfo import ZoneInfo
 
-from coffee_club_report import IIKO, api, report, sales
+from coffee_club_report import IIKO, api, period_report
 
 
 def setting(key):
@@ -23,8 +23,8 @@ OWNER = int(setting('TELEGRAM_CHAT_ID'))
 ORG = setting('IIKO_ORG_ID')
 MOSCOW = ZoneInfo('Europe/Moscow')
 SECRET = hmac.digest(BOT.encode(), b'coffee-club-webhook-v1', 'sha256').hex()
-BUTTONS = [['📊 Сегодня', '📈 Вчера']]
-MENU = 'Выбери день для отчёта Coffee Club. Время московское. Утренний отчёт приходит в 09:00.'
+BUTTONS = [['📊 Сегодня', '📈 Вчера'], ['📅 Неделя', '🗓 Месяц'], ['🏆 Топ-10 за месяц']]
+MENU = 'Выбери период. Неделя — с понедельника, месяц — с первого числа. В каждом отчёте есть топ продаж. Время московское. Утренний отчёт приходит в 09:00.'
 recent = deque(maxlen=256)
 lock = Lock()
 
@@ -39,14 +39,24 @@ def telegram(method, **params):
 
 def answer(text):
     command = text.strip().lower().split('@', 1)[0].split(' ', 1)[0]
+    last = datetime.now(MOSCOW).date()
+    current = True
+    top = False
     if command in ('/today', 'сегодня', '📊'):
-        delta = 0
+        first = last
     elif command in ('/yesterday', '/report', 'вчера', '📈'):
-        delta = 1
+        last -= timedelta(days=1)
+        first = last
+        current = False
+    elif command in ('/week', 'неделя', '📅'):
+        first = last - timedelta(days=last.weekday())
+    elif command in ('/month', 'месяц', '🗓', '🗓️'):
+        first = last.replace(day=1)
+    elif command in ('/top', 'топ', 'топ-10', '🏆'):
+        first = last.replace(day=1)
+        top = True
     else:
         return MENU
-    now = datetime.now(MOSCOW)
-    day = now.date() - timedelta(days=delta)
     try:
         token = api(IIKO + '/api/v2/access_token', {
             'appId': setting('IIKO_APP_ID'),
@@ -54,13 +64,7 @@ def answer(text):
             'apiKey': setting('IIKO_API_KEY')}, stage='iiko auth')['token']
         if not token:
             raise ValueError()
-        current = sales(day, ORG, token)
-        prior = sales(day - timedelta(days=1), ORG, token) if delta else None
-        result = report(day, current, prior)
-        if not delta:
-            result = result.removesuffix('\nНет подтверждённых данных за предыдущий день.')
-            result += now.strftime('\nПромежуточный отчёт на %H:%M МСК')
-        return result
+        return period_report(first, last, ORG, token, current=current, top_only=top)
     except Exception as error:
         print('Report unavailable:', type(error).__name__, flush=True)
         return 'Не удалось получить данные iiko. Попробуй позже.'
@@ -122,7 +126,10 @@ def configure():
     telegram('setMyCommands', scope={'type': 'chat', 'chat_id': OWNER}, commands=[
         {'command': 'start', 'description': 'Открыть меню'},
         {'command': 'today', 'description': 'Сегодня на текущий момент'},
-        {'command': 'yesterday', 'description': 'Отчёт за вчера'}])
+        {'command': 'yesterday', 'description': 'Отчёт за вчера'},
+        {'command': 'week', 'description': 'С понедельника по сегодня'},
+        {'command': 'month', 'description': 'С первого числа по сегодня'},
+        {'command': 'top', 'description': 'Топ-10 за текущий месяц'}])
     telegram('setWebhook', url=url, secret_token=SECRET, max_connections=1,
              allowed_updates=['message'])
     print('Webhook configured', flush=True)
