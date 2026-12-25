@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+from uuid import UUID
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
@@ -29,7 +30,19 @@ def api(url, payload, token=None, *, stage):
                     body = exc.read(16384).decode('utf-8', 'replace').lower()
             except Exception:
                 body = ''
+            try:
+                request_id = str(UUID(json.loads(body)['correlationid']))
+                if request_id not in payload.values():
+                    reason = ' correlationId=' + request_id
+            except (ValueError, KeyError, TypeError):
+                pass
+            if not body.strip():
+                reason += ' (пустой ответ)'
             for marker, label in [
+                ('clientsecret', 'упомянут clientSecret'),
+                ('client secret', 'упомянут clientSecret'),
+                ('appid', 'упомянут appId'),
+                ('apikey', 'упомянут apiKey'),
                 ('license for using the cloud api has expired', 'истекла лицензия Cloud API'),
                 ('apilogin has been blocked', 'API-логин заблокирован'),
                 ('apilogin is absent', 'отсутствует API-логин'),
@@ -37,7 +50,7 @@ def api(url, payload, token=None, *, stage):
                 ('invalid_client', 'приложение не прошло авторизацию'),
             ]:
                 if marker in body:
-                    reason = ' — ' + label
+                    reason += ' — ' + label
                     break
         raise RuntimeError(f'{stage}: HTTP {exc.code}{reason}') from None
     except (URLError, TimeoutError, ValueError):
@@ -108,6 +121,16 @@ def main():
     if not cfg['TELEGRAM_CHAT_ID'].isdigit():
         raise RuntimeError('Нужен числовой ID личного Telegram-чата')
     date = datetime.now(ZoneInfo('Europe/Moscow')).date() - timedelta(days=1)
+    for key in keys[:3]:
+        value = cfg[key]
+        if '***' in value or value[0] in ('"', "'") or any(c.isspace() for c in value):
+            raise RuntimeError('Проверьте кавычки, пробелы или маску в ' + key)
+    if len({cfg[k] for k in keys[:3]}) != 3 or cfg[keys[0]] == cfg[keys[3]]:
+        raise RuntimeError('Повторяются значения параметров iiko')
+    try:
+        UUID(cfg[keys[0]])
+    except ValueError:
+        raise RuntimeError('Неверный формат IIKO_APP_ID') from None
     response = api(IIKO + '/api/v2/access_token', {
         'appId': cfg[keys[0]], 'clientSecret': cfg[keys[1]], 'apiKey': cfg[keys[2]]}, stage='iiko auth')
     token = response.get('token')
