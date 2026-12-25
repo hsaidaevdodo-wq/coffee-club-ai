@@ -168,15 +168,17 @@ def period_report(first, last, org, token, *, current=False, top_only=False):
                 if prior[0] > 0:
                     lines.append(f'Динамика: {(revenue / prior[0] - 1) * 100:+.1f}%')
     try:
-        rows = query_sales(first, last, org, token, ['DishName'], ['DishAmountInt'])
+        rows = query_sales(first, last, org, token, ['DishName'], ['DishAmountInt', 'DishDiscountSumInt'])
         items = {}
         for row in rows:
             name = ' '.join(str(row.get('DishName') or '').split())
-            if name:
+            if not name or name.casefold() in {'в зал', 'стандартное', 'с собой сэндвич'}:
+                continue
+            if numeric(row, 'DishDiscountSumInt') > 0:
                 items[name] = items.get(name, Decimal(0)) + numeric(row, 'DishAmountInt')
         ranked = sorted(((k, v) for k, v in items.items() if v > 0),
                         key=lambda item: (-item[1], item[0].casefold()))
-        lines += ['', '🏆 Топ-10 по количеству продаж']
+        lines += ['', '🏆 Топ-10 по количеству · позиции с выручкой']
         for i, (name, amount) in enumerate(ranked[:10], 1):
             lines.append(f'{i}. {name[:95]} — {amount.normalize():f}')
         if not ranked:
