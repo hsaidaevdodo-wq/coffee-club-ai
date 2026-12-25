@@ -13,7 +13,7 @@ IIKO = 'https://api-ru.iiko.services'
 PLAN = Decimal('70000')
 
 
-def api(url, payload, token=None):
+def api(url, payload, token=None, *, stage):
     headers = {'Content-Type': 'application/json'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
@@ -22,9 +22,26 @@ def api(url, payload, token=None):
         with urlopen(request, timeout=90) as response:
             return json.load(response, parse_float=Decimal)
     except HTTPError as exc:
-        raise RuntimeError(f'HTTP {exc.code}') from None
+        reason = ''
+        if stage == 'iiko auth':
+            try:
+                with exc:
+                    body = exc.read(16384).decode('utf-8', 'replace').lower()
+            except Exception:
+                body = ''
+            for marker, label in [
+                ('license for using the cloud api has expired', 'истекла лицензия Cloud API'),
+                ('apilogin has been blocked', 'API-логин заблокирован'),
+                ('apilogin is absent', 'отсутствует API-логин'),
+                ('is not authorized', 'отказ в авторизации'),
+                ('invalid_client', 'приложение не прошло авторизацию'),
+            ]:
+                if marker in body:
+                    reason = ' — ' + label
+                    break
+        raise RuntimeError(f'{stage}: HTTP {exc.code}{reason}') from None
     except (URLError, TimeoutError, ValueError):
-        raise RuntimeError('Ошибка сети или формата ответа API') from None
+        raise RuntimeError(f'{stage}: ошибка сети или формата ответа API') from None
 
 
 def sales(date, org_id, token):
@@ -38,7 +55,7 @@ def sales(date, org_id, token):
         {'name': 'OrderDeleted', 'filterType': 'IncludeValues', 'values': ['NOT_DELETED']}
     ], 'groupByRowFields': ['OpenDate.Typed'],
         'aggregateFields': ['DishDiscountSumInt', 'DishAmountInt'], 'buildSummary': True}
-    response = api(IIKO + '/api/reporting/v1/olap/get', payload, token)
+    response = api(IIKO + '/api/reporting/v1/olap/get', payload, token, stage=f'iiko sales {day}')
     rows = response.get('data')
     if not isinstance(rows, list):
         raise RuntimeError('В отчёте iiko отсутствует массив data')
@@ -92,7 +109,7 @@ def main():
         raise RuntimeError('Нужен числовой ID личного Telegram-чата')
     date = datetime.now(ZoneInfo('Europe/Moscow')).date() - timedelta(days=1)
     response = api(IIKO + '/api/v2/access_token', {
-        'appId': cfg[keys[0]], 'clientSecret': cfg[keys[1]], 'apiKey': cfg[keys[2]]})
+        'appId': cfg[keys[0]], 'clientSecret': cfg[keys[1]], 'apiKey': cfg[keys[2]]}, stage='iiko auth')
     token = response.get('token')
     if not isinstance(token, str) or not token:
         raise RuntimeError('iiko не выдал токен')
@@ -100,7 +117,7 @@ def main():
     prior = sales(date - timedelta(days=1), cfg[keys[3]], token)
     message = report(date, current, prior)
     sent = api('https://api.telegram.org/bot' + cfg[keys[4]] + '/sendMessage', {
-        'chat_id': int(cfg[keys[5]]), 'text': message})
+        'chat_id': int(cfg[keys[5]]), 'text': message}, stage='Telegram sendMessage')
     if sent.get('ok') is not True:
         raise RuntimeError('Telegram не подтвердил доставку')
     print('Отчёт отправлен:', date.isoformat())
