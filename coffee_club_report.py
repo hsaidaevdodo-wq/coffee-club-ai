@@ -57,21 +57,27 @@ def api(url, payload, token=None, *, stage):
         raise RuntimeError(f'{stage}: ошибка сети или формата ответа API') from None
 
 
-def sales(date, org_id, token):
+def query_sales(date, end, org_id, token, groups, fields):
     day = date.isoformat()
     payload = {'reportType': 'SALES', 'filters': [
         {'name': 'OpenDate.Typed', 'filterType': 'DateRange',
-         'periodType': 'CUSTOM', 'from': day, 'to': day,
+         'periodType': 'CUSTOM', 'from': day, 'to': end.isoformat(),
          'includeLow': True, 'includeHigh': True},
         {'name': 'Organization.Id', 'filterType': 'IncludeValues', 'values': [org_id]},
         {'name': 'DeletedWithWriteoff', 'filterType': 'IncludeValues', 'values': ['NOT_DELETED']},
         {'name': 'OrderDeleted', 'filterType': 'IncludeValues', 'values': ['NOT_DELETED']}
-    ], 'groupByRowFields': ['OpenDate.Typed'],
-        'aggregateFields': ['DishDiscountSumInt', 'DishAmountInt'], 'buildSummary': True}
+    ], 'groupByRowFields': groups,
+        'aggregateFields': fields, 'buildSummary': False}
     response = api(IIKO + '/api/reporting/v1/olap/get', payload, token, stage=f'iiko sales {day}')
     rows = response.get('data')
     if not isinstance(rows, list):
         raise RuntimeError('В отчёте iiko отсутствует массив data')
+    return rows
+
+
+def sales(date, org_id, token):
+    rows = query_sales(date, date, org_id, token, ['OpenDate.Typed'],
+                       ['DishDiscountSumInt', 'DishAmountInt'])
     if not rows:
         return None
     if len(rows) != 1:
@@ -112,6 +118,74 @@ def report(date, current, prior):
     return '\n'.join(result)
 
 
+def numeric(row, key):
+    value = Decimal(str(row[key]))
+    if not value.is_finite():
+        raise ValueError('Invalid metric')
+    return value
+
+
+def period_report(first, last, org, token, *, current=False, top_only=False):
+    if last < first or (last - first).days > 31:
+        raise ValueError('Invalid dates')
+    days = (last - first).days + 1
+    label = f'{last:%d.%m.%Y}' if days == 1 else f'{first:%d.%m.%Y} – {last:%d.%m.%Y}'
+    lines = ['☕ Coffee Club | ' + label]
+    if current:
+        lines.append(datetime.now(ZoneInfo('Europe/Moscow')).strftime('На %H:%M МСК · день ещё идёт'))
+    if not top_only:
+        fields = ['DishDiscountSumInt', 'DishAmountInt', 'UniqOrderId']
+        rows = query_sales(first, last, org, token, ['OpenDate.Typed'], fields)
+        if not rows:
+            return '\n'.join(lines + ['iiko не вернул данные о продажах.'])
+        seen = set()
+        revenue = quantity = orders = Decimal(0)
+        for row in rows:
+            day = datetime.fromisoformat(str(row['OpenDate.Typed'])[:10]).date()
+            if not first <= day <= last or day in seen:
+                raise ValueError('Unexpected sales date')
+            seen.add(day)
+            revenue += numeric(row, fields[0])
+            quantity += numeric(row, fields[1])
+            count = numeric(row, fields[2])
+            if count < 0 or count != int(count):
+                raise ValueError('Invalid check count')
+            orders += count
+        goal = PLAN * days
+        lines += [f'Выручка после скидок: {money(revenue)}',
+                  f'Заказов (чеков): {int(orders)}',
+                  'Средний чек: ' + (money(revenue / orders) if orders else 'нет данных'),
+                  f'Продано товарных единиц: {quantity.normalize():f}',
+                  f'План: {money(goal)}', f'Выполнение плана: {revenue / goal * 100:.1f}%',
+                  f'Отклонение от плана: {money(revenue - goal)}']
+        if len(seen) < days:
+            lines.append(f'Дней с данными: {len(seen)} из {days}.')
+        if days == 1 and not current:
+            prior = sales(last - timedelta(days=1), org, token)
+            if prior is not None:
+                lines.append('Изменение к предыдущему дню: ' + money(revenue - prior[0]))
+                if prior[0] > 0:
+                    lines.append(f'Динамика: {(revenue / prior[0] - 1) * 100:+.1f}%')
+    try:
+        rows = query_sales(first, last, org, token, ['DishName'], ['DishAmountInt'])
+        items = {}
+        for row in rows:
+            name = ' '.join(str(row.get('DishName') or '').split())
+            if name:
+                items[name] = items.get(name, Decimal(0)) + numeric(row, 'DishAmountInt')
+        ranked = sorted(((k, v) for k, v in items.items() if v > 0),
+                        key=lambda item: (-item[1], item[0].casefold()))
+        lines += ['', '🏆 Топ-10 по количеству продаж']
+        for i, (name, amount) in enumerate(ranked[:10], 1):
+            lines.append(f'{i}. {name[:95]} — {amount.normalize():f}')
+        if not ranked:
+            lines.append('Нет данных по позициям.')
+    except (RuntimeError, ValueError, KeyError, InvalidOperation) as error:
+        print('Ranking unavailable:', type(error).__name__, flush=True)
+        lines.append('Рейтинг позиций временно недоступен.')
+    return '\n'.join(lines)
+
+
 def main():
     keys = ['IIKO_APP_ID', 'IIKO_CLIENT_SECRET', 'IIKO_API_KEY',
             'IIKO_ORG_ID', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID']
@@ -136,9 +210,12 @@ def main():
     token = response.get('token')
     if not isinstance(token, str) or not token:
         raise RuntimeError('iiko не выдал токен')
-    current = sales(date, cfg[keys[3]], token)
-    prior = sales(date - timedelta(days=1), cfg[keys[3]], token)
-    message = report(date, current, prior)
+    try:
+        message = period_report(date, date, cfg[keys[3]], token)
+    except (RuntimeError, ValueError, KeyError, InvalidOperation) as error:
+        print('Extended report unavailable:', type(error).__name__, flush=True)
+        message = report(date, sales(date, cfg[keys[3]], token),
+                         sales(date - timedelta(days=1), cfg[keys[3]], token))
     sent = api('https://api.telegram.org/bot' + cfg[keys[4]] + '/sendMessage', {
         'chat_id': int(cfg[keys[5]]), 'text': message}, stage='Telegram sendMessage')
     if sent.get('ok') is not True:
