@@ -189,6 +189,151 @@ def period_report(first, last, org, token, *, current=False, top_only=False):
     return '\n'.join(lines)
 
 
+DAY = timedelta(days=1)
+METRICS = ['DishDiscountSumInt', 'UniqOrderId']
+
+
+def totals(rows):
+    sales_sum = checks = Decimal(0)
+    for row in rows:
+        sales_sum += numeric(row, METRICS[0])
+        n = numeric(row, METRICS[1])
+        if n < 0 or int(n) != n:
+            raise ValueError('Invalid count')
+        checks += n
+    return sales_sum, int(checks)
+
+
+def avg(pair):
+    return pair[0] / pair[1] if pair[1] else None
+
+
+def summary(pair):
+    check = avg(pair)
+    return f'{money(pair[0])} · {pair[1]} чек. · ' + (money(check) if check is not None else '—')
+
+
+def change(a, b):
+    if a is None or b is None or b <= 0:
+        return 'нет базы'
+    return f'{(a/b-1)*100:+.1f}%'
+
+
+def compare_dates(end, month):
+    if month:
+        start = end.replace(day=1)
+        prev_end = start - DAY
+        before = prev_end.replace(day=1)
+        span = min(end.day, prev_end.day) - 1
+    else:
+        start = end - DAY * end.weekday()
+        before = start - DAY * 7
+        span = end.weekday()
+    return start, start + DAY * span, before, before + DAY * span
+
+
+def compare_period(end, month, org, token):
+    a, b, c, d = compare_dates(end, month)
+    result = ['📆 Месяц' if month else '📆 Неделя']
+    pairs = []
+    for start, stop in [(a, b), (c, d)]:
+        label = f'{start:%d.%m.%y}–{stop:%d.%m.%y}'
+        rows = query_sales(start, stop, org, token, ['OpenDate.Typed'], METRICS)
+        expected = {(start + DAY*i).isoformat() for i in range((stop-start).days+1)}
+        if len(rows) != len(expected) or {str(r['OpenDate.Typed'])[:10] for r in rows} != expected:
+            result.append(label + ' · данные неполные, сравнение пропущено')
+            return result
+        pair = totals(rows)
+        pairs.append(pair)
+        result.extend([label, summary(pair)])
+    now, old = pairs
+    result += [f'Выручка {change(now[0], old[0])} · чеки {change(Decimal(now[1]), old[1])}',
+               'Средний чек ' + change(avg(now), avg(old))]
+    return result
+
+
+def channel(value):
+    label = ' '.join(str(value or '').split())
+    low = label.casefold()
+    if any(w in low for w in ('самовывоз', 'навынос', 'с собой', 'pickup', 'pick-up', 'takeaway', 'byclient')):
+        return 'Самовывоз'
+    if any(w in low for w in ('доставк', 'курьер', 'delivery', 'courier')):
+        return 'Доставка'
+    if low in ('зал', 'в зале', 'в зал', 'в ресторане', 'обслуживание в зале', 'dine-in', 'dinein'):
+        return 'Зал'
+    return 'Уточнить: ' + (label[:45] or 'без типа')
+
+
+def breakdown(end, org, token, hours):
+    name = 'HourOpen' if hours else 'OrderType'
+    rows = query_sales(end, end, org, token, [name], METRICS)
+    if not rows:
+        return 'За этот день нет данных iiko.'
+    reference = totals(query_sales(end, end, org, token, ['OpenDate.Typed'], METRICS))
+    if totals(rows) != reference:
+        return 'Разбивка не совпала с итогом дня. Запроси её позже.'
+    groups = {}
+    for row in rows:
+        if hours:
+            key = int(str(row[name]).split(':')[0])
+            if not 0 <= key < 24:
+                raise ValueError('Unexpected hour')
+        else:
+            key = channel(row.get(name))
+        groups.setdefault(key, []).append(row)
+    data = {k: totals(v) for k,v in groups.items()}
+    title = '🕐 Часы открытия заказов' if hours else '🛍 Каналы по типу заказа iiko'
+    result = [f'{title} · {end:%d.%m.%Y}', 'Выручка · чеки · средний чек']
+    if hours:
+        best = max(data, key=lambda k: data[k][0])
+        low = min(data, key=lambda k: data[k][0])
+        result.append(f'По выручке среди часов с данными: пик {best:02}:00, минимум {low:02}:00.')
+        result.extend(f'{k:02}:00 · {summary(data[k])}' for k in sorted(data))
+    else:
+        for k in ('Зал', 'Доставка', 'Самовывоз'):
+            result.append(k + ' · ' + (summary(data[k]) if k in data else 'нет отдельных данных'))
+        result.extend(k + ' · ' + summary(p) for k,p in data.items() if k.startswith('Уточнить'))
+    result.append('Итого · ' + summary(reference))
+    return '\n'.join(result)
+
+
+def advice(end, org, token):
+    from math import ceil
+    before = end - 7 * DAY
+    rows = query_sales(before, end, org, token, ['OpenDate.Typed'], METRICS)
+    days = {str(r['OpenDate.Typed'])[:10]: totals([r]) for r in rows}
+    now, old = days.get(end.isoformat()), days.get(before.isoformat())
+    if len(days) != len(rows) or not now or not avg(now) or avg(now) < 0:
+        return 'Недостаточно данных для рекомендаций.'
+    result = [f'💡 Рекомендации · {end:%d.%m.%Y}']
+    if now[0] < PLAN:
+        result.append(f'До плана {money(PLAN)} не хватило {money(PLAN-now[0])}. При том же среднем чеке нужно ещё {ceil((PLAN-now[0])/avg(now))} чеков.')
+    else:
+        result.append('План выполнен. Сверх плана ' + money(now[0]-PLAN) + '.')
+    if not old or not avg(old) or avg(old) < 0:
+        result.append('Для сравнения с прошлой неделей не хватает данных.')
+    else:
+        result.append(f'К {before:%d.%m.%Y} · выручка {change(now[0],old[0])} · чеки {change(Decimal(now[1]),old[1])} · средний чек {change(avg(now),avg(old))}.')
+        if now[1] < old[1]:
+            result.append('Чеков меньше. Сверь часы работы и доступность доставки. В слабый час протестируй предложение для повторного визита и сравни число чеков в тот же час через неделю.')
+        if avg(now) < avg(old):
+            result.append('Средний чек снизился. Предложи десерт к напитку без скидки. Через неделю сравни средний чек и валовую прибыль на чек.')
+        if now[1] >= old[1] and avg(now) >= avg(old):
+            result.append('Число чеков и средний чек не снизились. Проверь запас лидеров продаж перед пиком и сравни время ожидания через неделю.')
+    return '\n'.join(result)
+
+
+def analytics(command, end, org, token):
+    if command == '/tips':
+        return advice(end, org, token)
+    if command == '/compare':
+        lines = ['Выручка · чеки · средний чек']
+        for month in (False, True):
+            lines += [''] + compare_period(end, month, org, token)
+        return '\n'.join(lines)
+    return breakdown(end, org, token, command == '/hours')
+
+
 def main():
     keys = ['IIKO_APP_ID', 'IIKO_CLIENT_SECRET', 'IIKO_API_KEY',
             'IIKO_ORG_ID', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID']
@@ -219,6 +364,10 @@ def main():
         print('Extended report unavailable:', type(error).__name__, flush=True)
         message = report(date, sales(date, cfg[keys[3]], token),
                          sales(date - timedelta(days=1), cfg[keys[3]], token))
+    try:
+        message += '\n\n' + advice(date, cfg[keys[3]], token)
+    except Exception as error:
+        print('Advice unavailable:', type(error).__name__, flush=True)
     sent = api('https://api.telegram.org/bot' + cfg[keys[4]] + '/sendMessage', {
         'chat_id': int(cfg[keys[5]]), 'text': message}, stage='Telegram sendMessage')
     if sent.get('ok') is not True:
