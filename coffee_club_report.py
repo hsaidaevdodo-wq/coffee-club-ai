@@ -336,6 +336,63 @@ def analytics(command, end, org, token):
     return breakdown(end, org, token, command == '/hours')
 
 
+def checkpoint(day, hour, org, token):
+    from math import ceil
+    dates = [day - i*7*DAY for i in range(5)]
+    rows = query_sales(dates[-1], day, org, token, ['OpenDate.Typed', 'HourOpen'], METRICS)
+    groups = {d: {} for d in dates}
+    for r in rows:
+        d = datetime.fromisoformat(str(r['OpenDate.Typed'])[:10]).date()
+        if d not in groups:
+            continue
+        h = int(str(r['HourOpen']).split(':')[0])
+        if not 0 <= h < 24 or h in groups[d]:
+            raise ValueError('Duplicate or invalid hour')
+        groups[d][h] = r
+
+    def partial(d):
+        return totals([r for h, r in groups[d].items() if h < hour])
+
+    label = {14: 'Контроль продаж', 18: 'Прогноз на вечер', 23: 'Предварительные итоги'}[hour]
+    lines = [f'☕ Coffee Club · {label}', f'{day:%d.%m.%Y} до {hour}:00 МСК · по открытию заказа']
+    rev, n = partial(day)
+    if not n:
+        return '\n'.join(lines + ['⚠️ iiko не вернула чеки за полные часы. Проверь кассу и синхронизацию. Выручку нельзя подтвердить.'])
+    check = rev/n
+    gap = PLAN-rev
+    lines += [f'Выручка {money(rev)} · {n} чеков · средний {money(check)}',
+              f'План {money(PLAN)} · выполнено {rev/PLAN:.1%}']
+    if gap > 0:
+        lines.append('До плана ' + money(gap) + (f' · ещё {ceil(gap/check)} чеков при том же среднем' if check > 0 else ''))
+    else:
+        lines.append('Сверх плана ' + money(-gap))
+    hist = [d for d in dates[1:] if partial(d)[1] > 0 and partial(d)[0] > 0]
+    if len(hist) < 3:
+        return '\n'.join(lines + ['Мало данных за прошлые недели. Сравнение и прогноз пропущены. Сверь продажи с кассой.'])
+    base = sum(partial(d)[0] for d in hist)/len(hist)
+    volume = Decimal(sum(partial(d)[1] for d in hist))/len(hist)
+    typical = base/volume
+    if rev <= base*Decimal('0.85'):
+        lines.insert(0, '🔴 Выручка ниже обычной минимум на 15%')
+    lines += ['', 'Те же часы · ' + ', '.join(f'{d:%d.%m}' for d in hist),
+              f'В среднем {money(base)} · сейчас {change(rev,base)}',
+              f'Чеки {change(Decimal(n),volume)} · средний чек {change(check,typical)}']
+    if hour == 18:
+        remaining = [totals(groups[d].values())[0]-partial(d)[0] for d in hist]
+        forecast = rev+sum(remaining)/len(hist)
+        lines += ['', 'Прогноз на день ≈ ' + money(forecast) + f' · {forecast/PLAN:.1%} плана',
+                  'Факт плюс средняя выручка после 18:00 за указанные даты.']
+    if hour == 23:
+        action = 'Сверь чеки с кассой и проверь незакрытые заказы. Окончательный отчёт придёт утром.'
+    elif (n-volume)*typical < min(0, (check-typical)*n):
+        action = 'Просело число чеков. Проверь доступность доставки и очередь на кассе. Через час проверь число новых чеков.'
+    elif check < typical:
+        action = 'Средний чек ниже обычного. Проверь наличие десертов и предложи их к напиткам. Через час сверь средний чек.'
+    else:
+        action = 'Проверь запас лидеров продаж и время ожидания на выдаче.'
+    return '\n'.join(lines + ['', 'Задача управляющему', action])
+
+
 def main():
     keys = ['IIKO_APP_ID', 'IIKO_CLIENT_SECRET', 'IIKO_API_KEY',
             'IIKO_ORG_ID', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID']
@@ -344,7 +401,8 @@ def main():
         raise RuntimeError('Не заданы переменные: ' + ', '.join(missing))
     if not cfg['TELEGRAM_CHAT_ID'].isdigit():
         raise RuntimeError('Нужен числовой ID личного Telegram-чата')
-    date = datetime.now(ZoneInfo('Europe/Moscow')).date() - timedelta(days=1)
+    now = datetime.now(ZoneInfo('Europe/Moscow'))
+    date = now.date() - DAY
     for key in keys[:3]:
         value = cfg[key]
         if '***' in value or value[0] in ('"', "'") or any(c.isspace() for c in value):
@@ -360,16 +418,24 @@ def main():
     token = response.get('token')
     if not isinstance(token, str) or not token:
         raise RuntimeError('iiko не выдал токен')
-    try:
-        message = period_report(date, date, cfg[keys[3]], token)
-    except (RuntimeError, ValueError, KeyError, InvalidOperation) as error:
-        print('Extended report unavailable:', type(error).__name__, flush=True)
-        message = report(date, sales(date, cfg[keys[3]], token),
-                         sales(date - timedelta(days=1), cfg[keys[3]], token))
-    try:
-        message += '\n\n' + advice(date, cfg[keys[3]], token)
-    except Exception as error:
-        print('Advice unavailable:', type(error).__name__, flush=True)
+    if now.hour in (14, 18, 23):
+        date = now.date()
+        try:
+            message = checkpoint(date, now.hour, cfg[keys[3]], token)
+        except (RuntimeError, ValueError, KeyError, InvalidOperation, TypeError) as error:
+            print('Checkpoint unavailable:', type(error).__name__, flush=True)
+            message = f'⚠️ Coffee Club · {date:%d.%m} до {now.hour}:00 МСК. Не удалось проверить продажи iiko. Запроси «Смена» позже.'
+    else:
+        try:
+            message = period_report(date, date, cfg[keys[3]], token)
+        except (RuntimeError, ValueError, KeyError, InvalidOperation) as error:
+            print('Extended report unavailable:', type(error).__name__, flush=True)
+            message = report(date, sales(date, cfg[keys[3]], token),
+                             sales(date - timedelta(days=1), cfg[keys[3]], token))
+        try:
+            message += '\n\n' + advice(date, cfg[keys[3]], token)
+        except Exception as error:
+            print('Advice unavailable:', type(error).__name__, flush=True)
     sent = api('https://api.telegram.org/bot' + cfg[keys[4]] + '/sendMessage', {
         'chat_id': int(cfg[keys[5]]), 'text': message}, stage='Telegram sendMessage')
     if sent.get('ok') is not True:
@@ -390,3 +456,4 @@ if __name__ == '__main__':
             main()
         except RuntimeError as exc:
             sys.exit(str(exc))
+
