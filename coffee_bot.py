@@ -124,7 +124,10 @@ def question_report(question, today, token):
     if re.search('себестоим|прибыл|марж|рентабельн|фуд.?кост|food.?cost|финанс|списани|зарплат|фот\\b|оплат. труда', q):
         from finance import ledger, margin_report
         if re.search('списани|зарплат|фот\\b|оплат. труда',q):
-            return ledger(end, ORG, token)
+            if 'сегодня' in q:
+                return ledger(today, ORG, token, today)
+            start = end if 'вчера' in q else end - timedelta(days=end.weekday()) if 'недел' in q else None
+            return ledger(end, ORG, token, start)
         if 'сегодня' in q:
             return margin_report(today,today,ORG,token)
         start = end.replace(day=1) if 'месяц' in q else end - timedelta(days=end.weekday()) if 'недел' in q else end
@@ -181,8 +184,8 @@ def consult(question, today, token):
     return 'ИИ временно недоступен. Сводка iiko\n\n' + facts
 
 
-FIN = {'финансы': '/finance', 'финансы месяца':'/finmonth', 'маржа блюд':'/margins'}
-BUTTONS += [['Финансы', 'Финансы месяца'], ['Маржа блюд']]
+FIN = {'финансы': '/finance', 'финансы месяца':'/finmonth', 'маржа блюд':'/margins', 'списания и фот':'/ledger'}
+BUTTONS += [['Финансы', 'Финансы месяца'], ['Маржа блюд', 'Списания и ФОТ']]
 MENU += '\nФинансы — вчера. Финансы месяца и маржа блюд — с первого числа по вчера.'
 
 def answer(text):
@@ -197,7 +200,7 @@ def answer(text):
     current = True
     top = False
     command = EXTRA.get(command, command)
-    if text.lower() in FIN or command in (*FIN.values(), '/ledger'):
+    if text.lower() in FIN or command in FIN.values():
         command = FIN.get(text.lower(),command)
     elif text.lower() in ('смена','итоги смены') or command in ('/shift','/shiftlast'):
         command = '/shiftlast' if text.lower() == 'итоги смены' or command == '/shiftlast' else '/shift'
@@ -229,7 +232,7 @@ def answer(text):
             'apiKey': setting('IIKO_API_KEY')}, stage='iiko auth')['token']
         if not token:
             raise ValueError()
-        if command in (*FIN.values(), '/ledger'):
+        if command in FIN.values():
             from finance import finance
             return finance(command,last,ORG,token)
         if command in ('/shift','/shiftlast'):
@@ -306,6 +309,7 @@ def configure():
     if telegram('getWebhookInfo')['url'] not in ('', url):
         raise RuntimeError('Another webhook already configured')
     telegram('setMyCommands', scope={'type': 'chat', 'chat_id': OWNER}, commands=[
+        {'command': 'ledger', 'description': 'Проводки по списаниям и персоналу за месяц по вчера'},
         {'command': 'finance', 'description': 'Финансы за вчера'},
         {'command': 'finmonth', 'description': 'Финансы месяца по вчера'},
         {'command': 'margins', 'description': 'Маржа позиций месяца'},

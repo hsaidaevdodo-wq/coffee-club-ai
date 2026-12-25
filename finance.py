@@ -17,8 +17,8 @@ def rows_of(obj):
     raise ValueError('Unknown response shape')
 
 
-def ledger(end,org,token):
-    start = end.replace(day=1)
+def ledger(end,org,token,start=None):
+    start = start or end.replace(day=1)
     body = {'reportType':'TRANSACTIONS', 'filters':[
         {'name':'DateTime.DateTyped','filterType':'DateRange','periodType':'CUSTOM',
          'from':start.isoformat(),'to':end.isoformat(),'includeLow':True,'includeHigh':True},
@@ -37,14 +37,16 @@ def ledger(end,org,token):
         if str(r.get('Organization')).strip()!='Coffee Club':
             continue
         name = str(r.get('Account.Name') or '')
-        if not re.search(r'списан|порч|питан|персонал|недостач|заработн|зарплат|оплат. труда|фот\b|оклад|трудозатрат|salary|wage|write.off|потер|сотрудник|преми',name,re.I):
-            continue
         t = str(r.get('TransactionType') or 'без типа')
+        if not re.search(r'write.?off|salary|payroll|wage|списан|зарплат|начислен',t,re.I) and not re.search(r'списан|порч|питан|персонал|недостач|заработн|зарплат|оплат. труда|фот\b|оклад|трудозатрат|salary|wage|write.off|потер|сотрудник|преми',name,re.I):
+            continue
         inc = money(numeric(r,'Sum.Incoming')) if r.get('Sum.Incoming') is not None else '—'
         out = money(numeric(r,'Sum.Outgoing')) if r.get('Sum.Outgoing') is not None else '—'
         lines.append(f'{name[:65]} · {t[:50]} · приход {inc} · расход {out}')
     if len(lines)==1:
         lines.append('Не найдены отдельные проводки ФОТ или списаний. Суммы не подтверждены.')
+    if not any(re.search('зарплат|оплат. труда|заработн|оклад|payroll|salary|wage',l,re.I) for l in lines):
+        lines.append('Начисления зарплаты не подтверждены. ФОТ не рассчитан.')
     lines.append('Обороты по выбранным счетам. Не суммируй обе стороны проводок. Выплата не равна начислению.')
     return '\n'.join(lines)
 
