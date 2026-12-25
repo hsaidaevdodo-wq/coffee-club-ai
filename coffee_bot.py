@@ -173,6 +173,10 @@ def consult(question, today, token):
     return 'ИИ временно недоступен. Сводка iiko\n\n' + facts
 
 
+FIN = {'финансы': '/finance', 'финансы месяца':'/finmonth', 'маржа блюд':'/margins'}
+BUTTONS += [['Финансы', 'Финансы месяца'], ['Маржа блюд']]
+MENU += '\nФинансы — вчера. Финансы месяца и маржа блюд — с первого числа по вчера.'
+
 def answer(text):
     text = text.strip()
     if text.lower() in ('задать вопрос', '/ask', 'помощь'):
@@ -185,7 +189,9 @@ def answer(text):
     current = True
     top = False
     command = EXTRA.get(command, command)
-    if text.lower() in ('смена','итоги смены') or command in ('/shift','/shiftlast'):
+    if text.lower() in FIN or command in (*FIN.values(), '/fincheck'):
+        command = FIN.get(text.lower(),command)
+    elif text.lower() in ('смена','итоги смены') or command in ('/shift','/shiftlast'):
         command = '/shiftlast' if text.lower() == 'итоги смены' or command == '/shiftlast' else '/shift'
     elif text.startswith('/ask ') or (' ' in text and not text.startswith('/') and not any(text in row for row in BUTTONS)):
         question = text.removeprefix('/ask ').strip()
@@ -215,6 +221,9 @@ def answer(text):
             'apiKey': setting('IIKO_API_KEY')}, stage='iiko auth')['token']
         if not token:
             raise ValueError()
+        if command in (*FIN.values(), '/fincheck'):
+            from finance import finance
+            return finance(command,last,ORG,token)
         if command in ('/shift','/shiftlast'):
             return shift_report(datetime.now(MOSCOW), token, command == '/shiftlast')
         if question:
@@ -239,7 +248,15 @@ def process(update):
     with lock:
         if uid in recent:
             return
-        telegram('sendMessage', chat_id=OWNER, text=answer(msg['text']),
+        response = answer(msg['text'])
+        while len(response)>3600:
+            limit = response.rfind('\n',0,3600)
+            if limit < 1:
+                limit=3500
+            telegram('sendMessage',chat_id=OWNER,text=response[:limit])
+            response=response[limit:].lstrip()
+            time.sleep(1.05)
+        telegram('sendMessage', chat_id=OWNER, text=response,
                  reply_markup={'keyboard': BUTTONS, 'resize_keyboard': True,
                                'is_persistent': True})
         recent.append(uid)
@@ -281,6 +298,9 @@ def configure():
     if telegram('getWebhookInfo')['url'] not in ('', url):
         raise RuntimeError('Another webhook already configured')
     telegram('setMyCommands', scope={'type': 'chat', 'chat_id': OWNER}, commands=[
+        {'command': 'finance', 'description': 'Финансы за вчера'},
+        {'command': 'finmonth', 'description': 'Финансы месяца по вчера'},
+        {'command': 'margins', 'description': 'Маржа позиций месяца'},
         {'command': 'shift', 'description': 'Ход смены по полным часам'},
         {'command': 'shiftlast', 'description': 'Итоги вчерашней смены'},
         {'command': 'ask', 'description': 'Как задать вопрос по продажам'},
@@ -303,3 +323,4 @@ if __name__ == '__main__':
     configure()
     os.execlp('gunicorn', 'gunicorn', '-b', '0.0.0.0:' + os.getenv('PORT', '10000'),
               '--workers', '1', '--threads', '4', '--timeout', '120', 'coffee_bot:app')
+
