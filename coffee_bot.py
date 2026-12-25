@@ -121,6 +121,14 @@ def question_report(question, today, token):
     if re.search(r'позавчера|прошл|предыдущ|\d+[./-]\d+|\d+ (дн|недел|месяц)|январ|феврал|март|апрел|мая|июн|июл|август|сентябр|октябр|ноябр|декабр', q):
         if 'сравн' not in q or not re.search('прошл|предыдущ', q):
             return 'Уточни период. Доступны сегодня, вчера, текущая неделя или месяц. Для сопоставления с предыдущим периодом нажми «Сравнение».'
+    if re.search('себестоим|прибыл|марж|рентабельн|фуд.?кост|food.?cost|финанс|списани|зарплат|фот\\b|оплат. труда', q):
+        from finance import ledger, margin_report
+        if re.search('списани|зарплат|фот\\b|оплат. труда',q):
+            return ledger(end, ORG, token)
+        if 'сегодня' in q:
+            return margin_report(today,today,ORG,token)
+        start = end.replace(day=1) if 'месяц' in q else end - timedelta(days=end.weekday()) if 'недел' in q else end
+        return margin_report(start,end,ORG,token)
     if re.search('сравн|динамик|упал|снизил|вырос|падени', q) and not re.search('вчера|сегодня', q):
         return analytics('/compare', end, ORG, token)
     if re.search('сегодня|недел|месяц', q) and re.search('час|пик|канал|самовывоз|доставк|в зале', q):
@@ -189,7 +197,7 @@ def answer(text):
     current = True
     top = False
     command = EXTRA.get(command, command)
-    if text.lower() in FIN or command in (*FIN.values(), '/fincheck'):
+    if text.lower() in FIN or command in (*FIN.values(), '/ledger'):
         command = FIN.get(text.lower(),command)
     elif text.lower() in ('смена','итоги смены') or command in ('/shift','/shiftlast'):
         command = '/shiftlast' if text.lower() == 'итоги смены' or command == '/shiftlast' else '/shift'
@@ -221,7 +229,7 @@ def answer(text):
             'apiKey': setting('IIKO_API_KEY')}, stage='iiko auth')['token']
         if not token:
             raise ValueError()
-        if command in (*FIN.values(), '/fincheck'):
+        if command in (*FIN.values(), '/ledger'):
             from finance import finance
             return finance(command,last,ORG,token)
         if command in ('/shift','/shiftlast'):

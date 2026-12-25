@@ -436,6 +436,15 @@ def main():
             message += '\n\n' + advice(date, cfg[keys[3]], token)
         except Exception as error:
             print('Advice unavailable:', type(error).__name__, flush=True)
+    if now.hour == 9:
+        try:
+            from finance import margin_report
+            brief = margin_report(date, date, cfg[keys[3]], token).split('\\n\\n')[0]
+            if len(message)+len(brief)<3700:
+                message += '\\n\\n' + brief
+        except Exception as error:
+            print('Finance unavailable:', type(error).__name__, flush=True)
+            message += '\\nФинансовый блок временно недоступен.'
     sent = api('https://api.telegram.org/bot' + cfg[keys[4]] + '/sendMessage', {
         'chat_id': int(cfg[keys[5]]), 'text': message}, stage='Telegram sendMessage')
     if sent.get('ok') is not True:
@@ -456,4 +465,5 @@ if __name__ == '__main__':
             main()
         except RuntimeError as exc:
             sys.exit(str(exc))
+
 

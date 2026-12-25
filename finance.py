@@ -17,35 +17,36 @@ def rows_of(obj):
     raise ValueError('Unknown response shape')
 
 
-def diagnostics(end, org, token):
-    result = ['iiko · проверка финансовых отчётов']
-    for label, path, body in [
-        ('Продажи', 'reporting/v1/olap/columns/get', {'reportType':'SALES'}),
-        ('Проводки', 'reporting/v1/olap/columns/get', {'reportType':'TRANSACTIONS'}),
-        ('Списания', 'inventory/v2/writeoff_document/list', {'organizationId':org, 'from':end.replace(day=1).isoformat(), 'to':end.isoformat(), 'returnFullDetails':True}),
-        ('Счета', 'finance/v1/account/list', {'filters':[], 'limit':100, 'offset':0})]:
-        try:
-            obj = api(IIKO + '/api/' + path, body, token, stage='finance')
-            rows = rows_of(obj)
-            result.append(f'{label} · строк {len(rows)}')
-            if 'reportType' in body:
-                names = [r['name'] for r in rows if r.get('canAggregate') or
-                         (label=='Проводки' and re.search('account|document|transactiontype|organization',r['name'],re.I))]
-                if label=='Продажи':
-                    names = [n for n in names if re.search('cost|profit|salary|wage|vat', n,re.I)]
-                result.append(', '.join(names)[:1000])
-            elif rows:
-                result.append(', '.join(rows[0].keys())[:450])
-                if label=='Счета':
-                    result.append(', '.join(str(r.get('name')) for r in rows if re.search('зарплат|оплат. труда|заработн|списани|оклад|фот|wage|salary',str(r.get('name')),re.I))[:320])
-                else:
-                    for k,v in rows[0].items():
-                        if isinstance(v,list) and v and isinstance(v[0],dict):
-                            result.append(k+' · '+', '.join(v[0])[:220])
-        except Exception as e:
-            status = re.search(r'HTTP \d+',str(e))
-            result.append(label+' · '+(status[0] if status else type(e).__name__))
-    return '\n'.join(result)[:3900]
+def ledger(end,org,token):
+    start = end.replace(day=1)
+    body = {'reportType':'TRANSACTIONS', 'filters':[
+        {'name':'DateTime.DateTyped','filterType':'DateRange','periodType':'CUSTOM',
+         'from':start.isoformat(),'to':end.isoformat(),'includeLow':True,'includeHigh':True},
+        {'name':'Organization','filterType':'IncludeValues','values':['Coffee Club']}],
+        'groupByRowFields':['Organization','Account.Name','TransactionType'],
+        'aggregateFields':['Sum.Incoming','Sum.Outgoing'],'buildSummary':False}
+    try:
+        rows = rows_of(api(IIKO+'/api/reporting/v1/olap/get',body,token,stage='ledger'))
+    except RuntimeError as err:
+        code = re.search(r'HTTP \d+',str(err))
+        return 'Проводки iiko недоступны · '+(code[0] if code else 'сбой соединения')
+    lines = [f'Проводки Coffee Club · {start:%d.%m}–{end:%d.%m.%Y}']
+    if not rows:
+        return lines[0] + '\nПо фильтру организации нет данных. Расходы не подтверждены.'
+    for r in rows:
+        if str(r.get('Organization')).strip()!='Coffee Club':
+            continue
+        name = str(r.get('Account.Name') or '')
+        if not re.search(r'списан|порч|питан|персонал|недостач|заработн|зарплат|оплат. труда|фот\b|оклад|трудозатрат|salary|wage|write.off|потер|сотрудник|преми',name,re.I):
+            continue
+        t = str(r.get('TransactionType') or 'без типа')
+        inc = money(numeric(r,'Sum.Incoming')) if r.get('Sum.Incoming') is not None else '—'
+        out = money(numeric(r,'Sum.Outgoing')) if r.get('Sum.Outgoing') is not None else '—'
+        lines.append(f'{name[:65]} · {t[:50]} · приход {inc} · расход {out}')
+    if len(lines)==1:
+        lines.append('Не найдены отдельные проводки ФОТ или списаний. Суммы не подтверждены.')
+    lines.append('Обороты по выбранным счетам. Не суммируй обе стороны проводок. Выплата не равна начислению.')
+    return '\n'.join(lines)
 
 
 def margin_report(start, end, org, token, dishes=False):
@@ -95,8 +96,8 @@ def margin_report(start, end, org, token, dishes=False):
 
 def finance(cmd,today,org,token):
     end = today-DAY
-    if cmd=='/fincheck':
-        return diagnostics(end,org,token)
+    if cmd=='/ledger':
+        return ledger(end,org,token)
     start = end.replace(day=1) if cmd in ('/finmonth','/margins') else end
     return margin_report(start,end,org,token,cmd=='/margins')
 
