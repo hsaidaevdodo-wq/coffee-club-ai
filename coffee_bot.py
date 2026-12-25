@@ -40,11 +40,78 @@ def telegram(method, **params):
     return answer['result']
 
 
-BUTTONS.append(['Задать вопрос'])
+BUTTONS += [['Смена', 'Итоги смены'], ['Задать вопрос']]
 HELP = ('Напиши вопрос о продажах Coffee Club. Например, «Какой средний чек вчера?», '
         '«Сравни выручку за неделю» или «Что продавалось лучше всего в этом месяце?». '
         'Для продолжения укажи период повторно. Не присылай ключи и данные гостей.')
+MENU += '\nСмена — сегодня по полным часам. Итоги смены — вчера. Сравнение с тем же днём недели.'
 MENU += '\n\n' + HELP
+
+
+def shift_report(now, token, yesterday=False):
+    from coffee_club_report import query_sales, METRICS, totals, avg, change, PLAN, money
+    from math import ceil
+    from decimal import Decimal
+    day = now.date() - timedelta(days=int(yesterday))
+    cutoff = 24 if yesterday else now.hour
+    if not cutoff:
+        return 'После полуночи ещё нет полного часа. Выбери «Итоги смены» за вчера.'
+    dates = [day - timedelta(days=7*i) for i in range(5)]
+    rows = query_sales(dates[-1], day, ORG, token, ['OpenDate.Typed', 'HourOpen'], METRICS)
+    groups = {d: {} for d in dates}
+    for r in rows:
+        d = datetime.fromisoformat(str(r['OpenDate.Typed'])[:10]).date()
+        if d not in groups:
+            continue
+        h = int(str(r['HourOpen']).split(':')[0])
+        if not 0 <= h < 24 or h in groups[d]:
+            return 'Не удалось однозначно определить часы заказов в iiko.'
+        groups[d][h] = r
+    def until(d):
+        return totals([r for h, r in groups[d].items() if h < cutoff])
+    current = until(day)
+    title = f'☕ Смена · {day:%d.%m.%Y} · 00:00–{cutoff:02}:00 МСК\nПо времени открытия заказа, до указанного часа.'
+    if not current[1]:
+        return title + '\nПока нет чеков за полные часы. Попробуй позже или выбери «Итоги смены».'
+    if yesterday:
+        daily = totals(query_sales(day, day, ORG, token, ['OpenDate.Typed'], METRICS))
+        if current != daily:
+            return 'Итог по часам расходится с дневной сводкой iiko. Сравнение отложено.'
+    rev, count = current
+    check = avg(current)
+    out = [title, f'Выручка {money(rev)} · чеков {count} · средний {money(check)}',
+           f'План {money(PLAN)} · {rev/PLAN:.1%}']
+    if rev < PLAN and check > 0:
+        label = 'Не хватило' if yesterday else 'Осталось'
+        out.append(f'{label} {money(PLAN-rev)} · при таком чеке ещё {ceil((PLAN-rev)/check)} чеков.')
+    elif rev >= PLAN:
+        out.append('Сверх плана ' + money(rev-PLAN))
+    hist = [d for d in dates[1:] if until(d)[1] > 0]
+    out.append('\nТе же часы в предыдущие недели · ' + ', '.join(f'{d:%d.%m}' for d in hist))
+    if len(hist) < 3:
+        return '\n'.join(out + ['Меньше трёх дат с чеками. Для вывода мало данных.'])
+    sales = sum(until(d)[0] for d in hist)
+    n = sum(until(d)[1] for d in hist)
+    base = sales/len(hist)
+    volume = Decimal(n)/len(hist)
+    typical = sales/n
+    if typical <= 0:
+        return '\n'.join(out + ['Нет положительной базы для сравнения.'])
+    out += [f'Выручка в среднем {money(base)} · сейчас {change(rev,base)}',
+            f'Чеков в среднем {volume:.1f} · сейчас {change(Decimal(count),volume)}',
+            f'Средний чек за все даты {money(typical)} · сейчас {change(check,typical)}']
+    quantity_effect = (count-volume)*typical
+    price_effect = (check-typical)*count
+    out.extend(['\nИзменение выручки к среднему ' + money(rev-base),
+                'За счёт числа чеков ' + money(quantity_effect),
+                'За счёт среднего чека ' + money(price_effect)])
+    if quantity_effect < 0 and quantity_effect <= price_effect:
+        action = 'Сверь доступность кассы и доставки. На следующей сопоставимой смене проверь число чеков к этому часу.'
+    elif price_effect < 0:
+        action = 'Проверь наличие популярных десертов. Предложи их к напиткам и сравни средний чек и маржу в следующую такую смену.'
+    else:
+        action = 'Проверь запас лидеров продаж и время ожидания. Сравни число чеков и средний чек в следующую такую смену.'
+    return '\n'.join(out + ['\nЗадача управляющему', action])
 
 
 def question_report(question, today, token):
@@ -118,7 +185,9 @@ def answer(text):
     current = True
     top = False
     command = EXTRA.get(command, command)
-    if text.startswith('/ask ') or (' ' in text and not text.startswith('/') and not any(text in row for row in BUTTONS)):
+    if text.lower() in ('смена','итоги смены') or command in ('/shift','/shiftlast'):
+        command = '/shiftlast' if text.lower() == 'итоги смены' or command == '/shiftlast' else '/shift'
+    elif text.startswith('/ask ') or (' ' in text and not text.startswith('/') and not any(text in row for row in BUTTONS)):
         question = text.removeprefix('/ask ').strip()
     elif command in EXTRA.values():
         last -= timedelta(days=1)
@@ -146,6 +215,8 @@ def answer(text):
             'apiKey': setting('IIKO_API_KEY')}, stage='iiko auth')['token']
         if not token:
             raise ValueError()
+        if command in ('/shift','/shiftlast'):
+            return shift_report(datetime.now(MOSCOW), token, command == '/shiftlast')
         if question:
             return consult(question, last, token)
         if command in EXTRA.values():
@@ -210,6 +281,8 @@ def configure():
     if telegram('getWebhookInfo')['url'] not in ('', url):
         raise RuntimeError('Another webhook already configured')
     telegram('setMyCommands', scope={'type': 'chat', 'chat_id': OWNER}, commands=[
+        {'command': 'shift', 'description': 'Ход смены по полным часам'},
+        {'command': 'shiftlast', 'description': 'Итоги вчерашней смены'},
         {'command': 'ask', 'description': 'Как задать вопрос по продажам'},
         {'command': 'start', 'description': 'Открыть меню'},
         {'command': 'today', 'description': 'Сегодня на текущий момент'},
