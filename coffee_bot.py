@@ -188,8 +188,137 @@ FIN = {'финансы': '/finance', 'финансы месяца':'/finmonth', 
 BUTTONS += [['Финансы', 'Финансы месяца'], ['Маржа блюд', 'Списания и ФОТ']]
 MENU += '\nФинансы — вчера. Финансы месяца и маржа блюд — с первого числа по вчера.'
 
+
+BUTTONS += [['Прибыль', 'Прибыль за прошлый месяц']]
+MENU += '\nПрибыль из Google Таблиц — /pnl или /pnl ММ.ГГГГ.'
+
+
+def sheet_values():
+    """Only request monthly totals. Neither credentials nor replies go to logs."""
+    import base64
+    import subprocess
+    import tempfile
+    from urllib.parse import quote, urlencode
+    from urllib.request import Request, urlopen
+    import re
+
+    sheet = setting('PNL_SHEET_ID')
+    if not re.fullmatch(r'[\w-]+', sheet):
+        raise ValueError('sheet')
+    with open('/etc/secrets/coffee-reader.json', encoding='utf8') as src:
+        account = json.load(src)
+    if account['type'] != 'service_account':
+        raise ValueError('credential type')
+    endpoint = 'https://oauth2.googleapis.com/token'
+    now = int(time.time())
+
+    def encode(data):
+        return base64.urlsafe_b64encode(data).rstrip(b'')
+    claims = dict(iss=account['client_email'], aud=endpoint, iat=now, exp=now+600,
+                  scope='https://www.googleapis.com/auth/spreadsheets.readonly')
+    unsigned = encode(b'{"alg":"RS256","typ":"JWT"}') + b'.' + encode(json.dumps(claims).encode())
+    # Render Linux. The private key stays in an anonymous file descriptor.
+    with tempfile.TemporaryFile() as key:
+        key.write(account['private_key'].encode())
+        key.seek(0)
+        fd = key.fileno()
+        signature = subprocess.run(
+            ['openssl', 'dgst', '-sha256', '-sign', '/proc/self/fd/'+str(fd)],
+            input=unsigned, pass_fds=(fd,), capture_output=True, check=True, timeout=4).stdout
+    body = urlencode(dict(grant_type='urn:ietf:params:oauth:grant-type:jwt-bearer',
+                          assertion=unsigned+b'.'+encode(signature))).encode()
+    with urlopen(endpoint, body, timeout=7) as reply:
+        access = json.load(reply)['access_token']
+    url = ('https://sheets.googleapis.com/v4/spreadsheets/'+sheet+'/values/'
+           + quote("'P&L'!B5:O22", safe='') + '?valueRenderOption=UNFORMATTED_VALUE')
+    with urlopen(Request(url, headers={'Authorization':'Bearer '+access}), timeout=8) as reply:
+        return json.load(reply)['values']
+
+
+def pnl_summary(rows, month):
+    from datetime import date
+    from calendar import monthrange
+    from math import isfinite
+    epoch = date(1899, 12, 30)
+    first = month.replace(day=1)
+    title = 'Coffee Club · P&L · ' + first.strftime('%m.%Y')
+    if len(rows) < 16 or [row[0] for row in rows[:16]] != [
+        'Показатель', 'Данные iiko по дату включительно', 'Выручка после скидок',
+        'Себестоимость продаж', 'Валовая прибыль', 'Себестоимость / выручка',
+        'Валовая маржа', 'Расходы за месяц, ₽', 'Зарплаты и взносы', 'Постоянные',
+        'Переменные', 'Прочие и налоги', 'Списания сверх учтённых расходов',
+        'Всего расходов сверх себестоимости', 'ФОТ со взносами / выручка', 'Статус месяца']:
+        raise ValueError('layout')
+    serial = (first-epoch).days
+    if serial not in rows[0]:
+        return title + '\nВ таблице нет столбца за этот месяц.'
+    col = rows[0].index(serial)
+
+    def number(n):
+        row = rows[n-5] if len(rows) > n-5 else []
+        x = row[col] if len(row) > col else None
+        return x if type(x) in (float, int) and isfinite(x) else None
+
+    def rub(x):
+        return f'{x:,.2f}'.replace(',', ' ').replace('.', ',') + ' ₽'
+
+    last = first.replace(day=monthrange(first.year, first.month)[1])
+    cutoff = number(6)
+    out = [title, 'Источник · Google Таблицы']
+    needs = []
+    if cutoff is None or not serial <= cutoff <= (last-epoch).days:
+        needs.append('дата отчёта iiko')
+    else:
+        out.append('iiko по ' + (epoch+timedelta(days=cutoff)).strftime('%d.%m.%Y'))
+        for n, label in [(7,'Выручка'), (8,'Себестоимость'), (9,'Валовая прибыль')]:
+            if number(n) is not None:
+                out.append(label+' · '+rub(number(n)))
+        if cutoff != (last-epoch).days:
+            needs.append('данные iiko за полный месяц')
+    if number(7) is None or number(8) is None or number(9) is None:
+        needs.append('выручка и себестоимость')
+    out.append('\nРасходы за месяц')
+    for n,label in enumerate(['Зарплаты и взносы','Постоянные','Переменные','Прочие','Доп. списания (строка 17)'],13):
+        if number(n) is None:
+            needs.append(label)
+        else:
+            out.append(label+' · '+rub(number(n)))
+    if needs:
+        out.append('Осталось заполнить или проверить — '+', '.join(needs)+'.')
+    elif (len(rows[15]) > col and rows[15][col]=='Рассчитано'
+          and number(21) is not None and number(18) is not None
+          and abs(number(21)-(number(9)-sum(number(i) for i in range(13,18)))) < 0.01):
+        out.append('\nПрибыль после расходов · '+rub(number(21)))
+        if number(22) is not None:
+            out.append(f'Рентабельность · {number(22):.1%}')
+    else:
+        out.append('Проверьте формулы итогов P&L.')
+    return '\n'.join(out)
+
+
+def pnl_command(text):
+    today = datetime.now(MOSCOW).date()
+    month = today.replace(day=1)
+    if text.lower() == 'прибыль за прошлый месяц':
+        month -= timedelta(days=1)
+    elif text.lower() != 'прибыль' and len(text.split()) > 1:
+        try:
+            month = datetime.strptime(text.split(None,1)[1], '%m.%Y').date()
+        except ValueError:
+            return 'Формат команды — /pnl ММ.ГГГГ'
+    if not os.getenv('PNL_SHEET_ID') or not os.path.isfile('/etc/secrets/coffee-reader.json'):
+        return 'Чтение Google Таблиц ещё не подключено. Отчёт iiko доступен по /finmonth.'
+    try:
+        return pnl_summary(sheet_values(), month)
+    except Exception as exc:
+        print('P&L unavailable', type(exc).__name__, getattr(exc,'code',None), flush=True)
+        return 'Не удалось прочитать P&L. Проверьте доступ Google и структуру таблицы.'
+
+
 def answer(text):
     text = text.strip()
+    if text.lower() in ('прибыль', 'прибыль за прошлый месяц') or (text.lower().split() or [''])[0].split('@')[0] == '/pnl':
+        return pnl_command(text)
     if text.lower() in ('задать вопрос', '/ask', 'помощь'):
         return HELP + ('\nВопрос и сводка передаются в OpenAI API.' if os.getenv('OPENAI_API_KEY', '').strip() else '\nСейчас доступны сводки без ИИ.')
     if len(text) > 500 or any(x in text.lower() for x in ('sk-', 'token=', 'пароль', 'api_key', 'секретный ключ', 'clientsecret')):
@@ -309,6 +438,7 @@ def configure():
     if telegram('getWebhookInfo')['url'] not in ('', url):
         raise RuntimeError('Another webhook already configured')
     telegram('setMyCommands', scope={'type': 'chat', 'chat_id': OWNER}, commands=[
+        {'command': 'pnl', 'description': 'Прибыль из Google Таблиц · /pnl ММ.ГГГГ'},
         {'command': 'ledger', 'description': 'Проводки по списаниям и персоналу за месяц по вчера'},
         {'command': 'finance', 'description': 'Финансы за вчера'},
         {'command': 'finmonth', 'description': 'Финансы месяца по вчера'},
