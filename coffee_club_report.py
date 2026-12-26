@@ -393,6 +393,22 @@ def checkpoint(day, hour, org, token):
     return '\n'.join(lines + ['', 'Задача управляющему', action])
 
 
+def sync_signature(bot, stamp):
+    import hmac
+    return hmac.digest(bot.encode(), b'coffee-pnl-sync-v1:'+stamp.encode(), 'sha256').hex()
+
+
+def morning_sync(bot):
+    import time
+    stamp = str(int(time.time()))
+    request = Request('https://coffee-club-shali-commands.onrender.com/sync-pnl',
+                      data=b'', method='POST', headers={
+                          'X-Sync-Time': stamp, 'X-Sync-Auth': sync_signature(bot, stamp)})
+    with urlopen(request, timeout=110) as reply:
+        if reply.status != 200 or reply.read(10) != b'OK':
+            raise RuntimeError('sync not confirmed')
+
+
 def main():
     keys = ['IIKO_APP_ID', 'IIKO_CLIENT_SECRET', 'IIKO_API_KEY',
             'IIKO_ORG_ID', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID']
@@ -445,6 +461,14 @@ def main():
         except Exception as error:
             print('Finance unavailable:', type(error).__name__, flush=True)
             message += '\\nФинансовый блок временно недоступен.'
+    if now.hour == 9:
+        try:
+            morning_sync(cfg[keys[4]])
+            note = f'P&L · данные iiko по {date:%d.%m} сверены. /pnl'
+        except Exception as exc:
+            print('P&L sync unconfirmed:', type(exc).__name__, getattr(exc,'code',None),flush=True)
+            note = '⚠️ Обновление P&L не подтверждено. Проверь дату в /pnl и повтори /sync.'
+        message = note + '\n\n' + message[:3990]
     sent = api('https://api.telegram.org/bot' + cfg[keys[4]] + '/sendMessage', {
         'chat_id': int(cfg[keys[5]]), 'text': message}, stage='Telegram sendMessage')
     if sent.get('ok') is not True:

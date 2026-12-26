@@ -193,7 +193,7 @@ BUTTONS += [['Прибыль', 'Прибыль за прошлый месяц']]
 MENU += '\nПрибыль из Google Таблиц — /pnl или /pnl ММ.ГГГГ.'
 
 
-def sheet_values():
+def sheet_access(write=False):
     """Only request monthly totals. Neither credentials nor replies go to logs."""
     import base64
     import subprocess
@@ -215,7 +215,7 @@ def sheet_values():
     def encode(data):
         return base64.urlsafe_b64encode(data).rstrip(b'')
     claims = dict(iss=account['client_email'], aud=endpoint, iat=now, exp=now+600,
-                  scope='https://www.googleapis.com/auth/spreadsheets.readonly')
+                  scope='https://www.googleapis.com/auth/spreadsheets'+('' if write else '.readonly'))
     unsigned = encode(b'{"alg":"RS256","typ":"JWT"}') + b'.' + encode(json.dumps(claims).encode())
     # Render Linux. The private key stays in an anonymous file descriptor.
     with tempfile.TemporaryFile() as key:
@@ -229,10 +229,90 @@ def sheet_values():
                           assertion=unsigned+b'.'+encode(signature))).encode()
     with urlopen(endpoint, body, timeout=7) as reply:
         access = json.load(reply)['access_token']
+    return sheet, access
+
+
+def sheet_values(formulas=False):
+    from urllib.parse import quote
+    from urllib.request import Request, urlopen
+    sheet, access = sheet_access()
     url = ('https://sheets.googleapis.com/v4/spreadsheets/'+sheet+'/values/'
-           + quote("'P&L'!B5:O22", safe='') + '?valueRenderOption=UNFORMATTED_VALUE')
+           + quote("'P&L'!B5:O22", safe='') + '?valueRenderOption=' + ('FORMULA' if formulas else 'UNFORMATTED_VALUE'))
     with urlopen(Request(url, headers={'Authorization':'Bearer '+access}), timeout=8) as reply:
         return json.load(reply)['values']
+
+
+sync_lock = Lock()
+
+
+def save_totals(col, serial, amounts):
+    from urllib.parse import quote
+    from urllib.request import Request, urlopen
+    if not 1 <= col <= 13 or len(amounts) != 2:
+        raise ValueError('range')
+    letter = 'CDEFGHIJKLMNO'[col-1]
+    sheet, access = sheet_access(write=True)
+    target = f"'P&L'!{letter}6:{letter}8"
+    url = ('https://sheets.googleapis.com/v4/spreadsheets/'+sheet+'/values/'
+           + quote(target, safe='') + '?valueInputOption=RAW&includeValuesInResponse=true'
+           + '&responseValueRenderOption=UNFORMATTED_VALUE')
+    values = [[serial], [float(amounts[0])], [float(amounts[1])]]
+    req = Request(url, method='PUT', data=json.dumps({'values':values},allow_nan=False).encode(),
+                  headers={'Authorization':'Bearer '+access,'Content-Type':'application/json'})
+    with urlopen(req, timeout=12) as result:
+        response = json.load(result)
+    if response.get('updatedData',{}).get('values') != values:
+        raise ValueError('unconfirmed write')
+
+
+def sync_month(end):
+    from datetime import date
+    from coffee_club_report import query_sales, numeric
+    from finance import REV, COST, QTY
+    first = end.replace(day=1)
+    token = api(IIKO + '/api/v2/access_token', {
+        'appId': setting('IIKO_APP_ID'), 'clientSecret': setting('IIKO_CLIENT_SECRET'),
+        'apiKey': setting('IIKO_API_KEY')}, stage='iiko auth')['token']
+    if not token:
+        raise ValueError('auth')
+    data = query_sales(first,end,ORG,token,['OpenDate.Typed'],[REV,COST,QTY])
+    dates = {str(r['OpenDate.Typed'])[:10] for r in data}
+    expected = {(first+timedelta(days=i)).isoformat() for i in range(end.day)}
+    if dates != expected or len(data)!=len(expected):
+        raise ValueError('incomplete dates')
+    amounts = [round(sum(numeric(row,k) for row in data),2) for k in (REV,COST)]
+    if min(amounts)<=0:
+        raise ValueError('review sales')
+    rows = sheet_values(formulas=True)
+    epoch = date(1899,12,30)
+    header = (first-epoch).days
+    if [r[0] for r in rows[:4]] != ['Показатель','Данные iiko по дату включительно',
+            'Выручка после скидок','Себестоимость продаж'] or rows[0].count(header)!=1:
+        raise ValueError('layout')
+    col = rows[0].index(header)
+    serial = (end-epoch).days
+    old = [row[col] if len(row)>col else None for row in rows[1:4]]
+    if any(v not in ('',None) for v in old):
+        if not all(type(v) in (float,int) for v in old) or not header<=old[0]<=serial:
+            raise ValueError('manual or newer values')
+        if old[0]==serial:
+            if old[1:] != list(map(float,amounts)):
+                raise ValueError('same date conflict')
+            return 'Уже актуально'
+    save_totals(col,serial,amounts)
+    return 'Обновлено'
+
+
+def refresh_pnl():
+    try:
+        with sync_lock:
+            end = datetime.now(MOSCOW).date()-timedelta(days=1)
+            status = sync_month(end)
+            print('P&L sync:', end.isoformat(), status, flush=True)
+            return f'{status} · P&L по {end:%d.%m.%Y}. Отчёт /pnl {end:%m.%Y}'
+    except Exception as exc:
+        print('P&L sync failed:', type(exc).__name__, getattr(exc,'code',None), flush=True)
+        return None
 
 
 def pnl_summary(rows, month):
@@ -317,6 +397,8 @@ def pnl_command(text):
 
 def answer(text):
     text = text.strip()
+    if text.lower() == '/sync':
+        return refresh_pnl() or 'Не удалось подтвердить обновление. Проверь даты и суммы iiko и строки 6–8 P&L.'
     if text.lower() in ('прибыль', 'прибыль за прошлый месяц') or (text.lower().split() or [''])[0].split('@')[0] == '/pnl':
         return pnl_command(text)
     if text.lower() in ('задать вопрос', '/ask', 'помощь'):
@@ -409,6 +491,15 @@ def app(env, start_response):
         return [b'OK' if status == '200 OK' else b'']
     if env['REQUEST_METHOD'] in ('GET', 'HEAD') and env['PATH_INFO'] == '/':
         return respond('200 OK')
+    if env['REQUEST_METHOD'] == 'POST' and env['PATH_INFO'] == '/sync-pnl':
+        from coffee_club_report import sync_signature
+        stamp = env.get('HTTP_X_SYNC_TIME','')
+        signature = env.get('HTTP_X_SYNC_AUTH','')
+        if not (len(stamp)==10 and stamp.isascii() and stamp.isdigit()
+                and abs(time.time()-int(stamp)) < 180
+                and hmac.compare_digest(signature.encode(),sync_signature(BOT,stamp).encode())):
+            return respond('403 Forbidden')
+        return respond('200 OK' if refresh_pnl() else '503 Service Unavailable')
     if env['REQUEST_METHOD'] != 'POST' or env['PATH_INFO'] != '/telegram':
         return respond('404 Not Found')
     supplied = env.get('HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN', '')
@@ -438,6 +529,7 @@ def configure():
     if telegram('getWebhookInfo')['url'] not in ('', url):
         raise RuntimeError('Another webhook already configured')
     telegram('setMyCommands', scope={'type': 'chat', 'chat_id': OWNER}, commands=[
+        {'command': 'sync', 'description': 'Сверить P&L с iiko по вчера'},
         {'command': 'pnl', 'description': 'Прибыль из Google Таблиц · /pnl ММ.ГГГГ'},
         {'command': 'ledger', 'description': 'Проводки по списаниям и персоналу за месяц по вчера'},
         {'command': 'finance', 'description': 'Финансы за вчера'},
