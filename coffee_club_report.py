@@ -405,8 +405,11 @@ def morning_sync(bot):
                       data=b'', method='POST', headers={
                           'X-Sync-Time': stamp, 'X-Sync-Auth': sync_signature(bot, stamp)})
     with urlopen(request, timeout=110) as reply:
-        if reply.status != 200 or reply.read(10) != b'OK':
-            raise RuntimeError('sync not confirmed')
+        data = reply.read(16384)
+        if data == b'OK':
+            return True, 'Контроль бюджета · /budget'
+        result = json.loads(data)
+        return result['synced'] is True, str(result['budget'])[:1400]
 
 
 def main():
@@ -463,12 +466,14 @@ def main():
             message += '\\nФинансовый блок временно недоступен.'
     if now.hour == 9:
         try:
-            morning_sync(cfg[keys[4]])
-            note = f'P&L · данные iiko по {date:%d.%m} сверены. /pnl'
+            synced, budget = morning_sync(cfg[keys[4]])
+            note = (f'P&L · данные iiko по {date:%d.%m} сверены. /pnl' if synced
+                    else '⚠️ Сверка iiko не подтверждена. Проверьте /pnl и повторите /sync.')
+            note += '\n'+budget
         except Exception as exc:
             print('P&L sync unconfirmed:', type(exc).__name__, getattr(exc,'code',None),flush=True)
             note = '⚠️ Обновление P&L не подтверждено. Проверь дату в /pnl и повтори /sync.'
-        message = note + '\n\n' + message[:3990]
+        message = note + '\n\n' + message[:max(0,3950-len(note))]
     sent = api('https://api.telegram.org/bot' + cfg[keys[4]] + '/sendMessage', {
         'chat_id': int(cfg[keys[5]]), 'text': message}, stage='Telegram sendMessage')
     if sent.get('ok') is not True:

@@ -232,12 +232,12 @@ def sheet_access(write=False):
     return sheet, access
 
 
-def sheet_values(formulas=False):
+def sheet_values(formulas=False, *, control=False):
     from urllib.parse import quote
     from urllib.request import Request, urlopen
     sheet, access = sheet_access()
     url = ('https://sheets.googleapis.com/v4/spreadsheets/'+sheet+'/values/'
-           + quote("'P&L'!B5:O22", safe='') + '?valueRenderOption=' + ('FORMULA' if formulas else 'UNFORMATTED_VALUE'))
+           + quote("'Контроль'!B5:O33" if control else "'P&L'!B5:O22", safe='') + '?valueRenderOption=' + ('FORMULA' if formulas else 'UNFORMATTED_VALUE'))
     with urlopen(Request(url, headers={'Authorization':'Bearer '+access}), timeout=8) as reply:
         return json.load(reply)['values']
 
@@ -395,8 +395,146 @@ def pnl_command(text):
         return 'Не удалось прочитать P&L. Проверьте доступ Google и структуру таблицы.'
 
 
+def sales_trend(end):
+    from coffee_club_report import compare_dates, query_sales, numeric
+    from finance import REV, COST, QTY
+    a,b,c,d = compare_dates(end, True)
+    token = api(IIKO + '/api/v2/access_token', {
+        'appId':setting('IIKO_APP_ID'), 'clientSecret':setting('IIKO_CLIENT_SECRET'),
+        'apiKey':setting('IIKO_API_KEY')}, stage='iiko auth')['token']
+    if not token:
+        raise ValueError('auth')
+    data = query_sales(c,b,ORG,token,['OpenDate.Typed'],[REV,COST,QTY])
+    daily = {}
+    for row in data:
+        day = datetime.fromisoformat(str(row['OpenDate.Typed'])[:10]).date()
+        if day in daily or not c<=day<=b:
+            raise ValueError('dates')
+        if day<=d or day>=a:
+            daily[day]=(numeric(row,REV),numeric(row,COST))
+    def totals(start):
+        period = [daily[start+timedelta(days=i)] for i in range(b.day)]
+        sales, cost = map(sum,zip(*period))
+        if sales<=0 or cost<=0:
+            raise ValueError('incomplete')
+        return sales,sales-cost,100*cost/sales
+    rev,gross,ratio = totals(a)
+    old,base,prior = totals(c)
+    def pct(x,y):
+        return f'{(x-y)/y:+.1%}' if y>0 else f'{x-y:+.2f} ₽'
+    trend = [f'iiko · 01–{b:%d.%m.%Y} к 01–{d:%d.%m.%Y}',
+             f'Выручка {pct(rev,old)} · валовая прибыль {pct(gross,base)}',
+             f'Доля себестоимости {ratio:.1f}% ({ratio-prior:+.2f} п. п.)']
+    if ratio-prior>=0.005:
+        trend.append('⚠️ Доля себестоимости выросла. Проверьте маржу позиций /margins.')
+    if gross<base:
+        trend.append('⚠️ Валовая прибыль снизилась на '+f'{base-gross:,.2f}'.replace(',',' ')+' ₽.')
+    return trend
+
+
+def budget_report(month, compact=False, as_of=None):
+    from datetime import date
+    from math import isfinite
+    rows = sheet_values(control=True)
+    epoch = date(1899,12,30)
+    first = month.replace(day=1)
+    serial = (first-epoch).days
+    title = f'Контроль · {first:%m.%Y}'
+    if len(rows)!=29 or any(rows[n-5][0]!=label for n,label in [
+        (5,'Месяц'),(19,'Введено • зарплаты и взносы'),(26,'Прибыль за закрытый месяц'),
+        (28,'Прогноз прибыли на конец месяца'),(29,'Изменение прибыли, ₽'),
+        (32,'Пустых статей расходов'),(33,'Статус')]):
+        raise ValueError('layout')
+    if serial not in rows[0]:
+        return title + ' · нет столбца месяца'
+    col = rows[0].index(serial)
+
+    def val(n, k=col):
+        row = rows[n-5]
+        x = row[k] if k<len(row) else None
+        if x in (None,''):
+            return None
+        if type(x) not in (int,float) or not isfinite(x):
+            raise ValueError('control value')
+        return x
+
+    def money(x):
+        return f'{x:,.2f}'.replace(',', ' ').replace('.', ',')+' ₽'
+
+    entered, missing = val(24), val(32)
+    fact = val(26) is not None
+    profit = val(26) if fact else val(28)
+    prior = col>1 and val(26,col-1) is not None
+    alerts, info = [], []
+    if val(14) is not None:
+        cutoff = epoch + timedelta(days=val(14))
+        if cutoff.replace(day=1)!=first:
+            raise ValueError('month')
+        title += f' · по {cutoff:%d.%m}'
+        if as_of and cutoff != as_of:
+            alerts.append('Данные iiko требуют сверки')
+        try:
+            info.extend(sales_trend(cutoff))
+        except Exception as err:
+            print('Comparison unavailable:',type(err).__name__,flush=True)
+            info.append('Сравнение iiko недоступно. Проверьте полноту данных за оба периода.')
+        if val(16) is not None:
+            info.append('Валовая прибыль '+money(val(16)))
+    else:
+        info.append('Нет данных iiko за месяц.')
+    if entered is not None:
+        info.append('Введено расходов '+money(entered))
+    for i,name in enumerate(('ФОТ','Постоянные','Переменные','Прочие','Доп. списания')):
+        used = val(i+19)
+        base = val(i+19,col-1) if prior else None
+        if used is not None and base is not None and used-base>=0.005:
+            alerts.append(name+' выше полного прошлого месяца на '+money(used-base))
+        elif not compact and used is not None:
+            info.append(name+' · '+money(used))
+    if profit is not None:
+        info.append(('Прибыль по факту ' if fact else 'Прогноз прибыли по расходам прошлого месяца ')+money(profit))
+        if profit < -0.005:
+            alerts.append('Убыток' if fact else 'Прогнозируется убыток')
+        prefix = 'Факт' if fact else 'Прогноз'
+        if val(29) is not None:
+            delta = val(29)
+            (alerts if delta<0 else info).append(prefix+' к прибыли прошлого месяца '+('+' if delta>0 else '')+money(delta))
+        if val(31) is not None:
+            info.append(f'{prefix} · рентабельность {val(31):.1%}')
+        if val(30) is not None and val(30)<-0.005:
+            alerts.append(f'{prefix} · рентабельность ниже прошлого месяца на {-val(30):.2f} п. п.')
+    elif val(18) is not None:
+        info.append('Прогноз валовой прибыли '+money(val(18))+' при текущем среднем за день')
+        info.append('Для прогноза после расходов нужен закрытый прошлый месяц.')
+    if missing:
+        info.append(f'Пустых статей расходов: {int(missing)}')
+    if compact:
+        info.append('/budget '+first.strftime('%m.%Y'))
+    return '\n'.join([title]+['⚠️ '+a for a in alerts]+info)
+
+
+def budget_command(text):
+    month = datetime.now(MOSCOW).date()-timedelta(days=1)
+    if text.lower() != 'контроль расходов' and len(text.split())>1:
+        try:
+            month = datetime.strptime(text.split(None,1)[1],'%m.%Y').date()
+        except ValueError:
+            return 'Формат — /budget ММ.ГГГГ'
+    try:
+        return budget_report(month)
+    except Exception as err:
+        print('Budget unavailable:',type(err).__name__,flush=True)
+        return 'Проверьте формулы и доступ к листу «Контроль».'
+
+
+BUTTONS += [['Контроль расходов']]
+MENU += '\nДинамика расходов и прибыли — /budget или /budget ММ.ГГГГ.'
+
+
 def answer(text):
     text = text.strip()
+    if text.lower() == 'контроль расходов' or (text.lower().split() or [''])[0].split('@')[0] == '/budget':
+        return budget_command(text)
     if text.lower() == '/sync':
         return refresh_pnl() or 'Не удалось подтвердить обновление. Проверь даты и суммы iiko и строки 6–8 P&L.'
     if text.lower() in ('прибыль', 'прибыль за прошлый месяц') or (text.lower().split() or [''])[0].split('@')[0] == '/pnl':
@@ -499,7 +637,15 @@ def app(env, start_response):
                 and abs(time.time()-int(stamp)) < 180
                 and hmac.compare_digest(signature.encode(),sync_signature(BOT,stamp).encode())):
             return respond('403 Forbidden')
-        return respond('200 OK' if refresh_pnl() else '503 Service Unavailable')
+        synced = bool(refresh_pnl())
+        end = datetime.now(MOSCOW).date()-timedelta(days=1)
+        try:
+            report = budget_report(end, compact=True, as_of=end)
+        except Exception as err:
+            print('Budget unavailable:',type(err).__name__,flush=True)
+            report = '⚠️ Контроль бюджета недоступен. Проверьте /budget.'
+        start_response('200 OK',[('Content-Type','application/json'),('Cache-Control','no-store')])
+        return [json.dumps({'synced':synced,'budget':report},ensure_ascii=False).encode()]
     if env['REQUEST_METHOD'] != 'POST' or env['PATH_INFO'] != '/telegram':
         return respond('404 Not Found')
     supplied = env.get('HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN', '')
@@ -529,6 +675,7 @@ def configure():
     if telegram('getWebhookInfo')['url'] not in ('', url):
         raise RuntimeError('Another webhook already configured')
     telegram('setMyCommands', scope={'type': 'chat', 'chat_id': OWNER}, commands=[
+        {'command': 'budget', 'description': 'Контроль расходов и прибыли'},
         {'command': 'sync', 'description': 'Сверить P&L с iiko по вчера'},
         {'command': 'pnl', 'description': 'Прибыль из Google Таблиц · /pnl ММ.ГГГГ'},
         {'command': 'ledger', 'description': 'Проводки по списаниям и персоналу за месяц по вчера'},
