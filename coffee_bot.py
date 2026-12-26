@@ -404,25 +404,38 @@ def sales_trend(end):
         'apiKey':setting('IIKO_API_KEY')}, stage='iiko auth')['token']
     if not token:
         raise ValueError('auth')
-    data = query_sales(c,b,ORG,token,['OpenDate.Typed'],[REV,COST,QTY])
-    daily = {}
-    for row in data:
-        day = datetime.fromisoformat(str(row['OpenDate.Typed'])[:10]).date()
-        if day in daily or not c<=day<=b:
-            raise ValueError('dates')
-        if day<=d or day>=a:
+    def period(start,stop):
+        data = query_sales(start,stop,ORG,token,['OpenDate.Typed'],[REV,COST,QTY])
+        daily = {}
+        for row in data:
+            day = datetime.fromisoformat(str(row['OpenDate.Typed'])[:10]).date()
+            if day in daily or not start<=day<=stop:
+                raise ValueError('dates')
             daily[day]=(numeric(row,REV),numeric(row,COST))
-    def totals(start):
-        period = [daily[start+timedelta(days=i)] for i in range(b.day)]
-        sales, cost = map(sum,zip(*period))
+        return daily
+
+    def totals(rows,start,stop):
+        days = [rows[start+timedelta(days=i)] for i in range((stop-start).days+1)]
+        sales, cost = map(sum,zip(*days))
         if sales<=0 or cost<=0:
             raise ValueError('incomplete')
         return sales,sales-cost,100*cost/sales
-    rev,gross,ratio = totals(a)
-    old,base,prior = totals(c)
+
+    current = period(a,end)
+    try:
+        rev,gross,ratio = totals(current,a,b)
+        old,base,prior = totals(period(c,d),c,d)
+        label = f'iiko · 01–{b:%d.%m.%Y} к 01–{d:%d.%m.%Y}'
+    except (RuntimeError,KeyError,ValueError,ArithmeticError) as err:
+        if end.day<14:
+            raise
+        a,b,c,d = end-timedelta(days=6),end,end-timedelta(days=13),end-timedelta(days=7)
+        rev,gross,ratio = totals(current,a,b)
+        old,base,prior = totals(current,c,d)
+        label = f'Месяцы не сопоставлены. iiko · {a:%d}–{b:%d.%m} к {c:%d}–{d:%d.%m}'
     def pct(x,y):
         return f'{(x-y)/y:+.1%}' if y>0 else f'{x-y:+.2f} ₽'
-    trend = [f'iiko · 01–{b:%d.%m.%Y} к 01–{d:%d.%m.%Y}',
+    trend = [label,
              f'Выручка {pct(rev,old)} · валовая прибыль {pct(gross,base)}',
              f'Доля себестоимости {ratio:.1f}% ({ratio-prior:+.2f} п. п.)']
     if ratio-prior>=0.005:
