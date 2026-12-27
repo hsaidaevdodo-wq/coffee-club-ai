@@ -303,11 +303,90 @@ def sync_month(end):
     return 'Обновлено'
 
 
+def sales_rows(first, end, token):
+    from coffee_club_report import query_sales, totals, METRICS
+    from decimal import Decimal, ROUND_HALF_UP
+    days = [(first+timedelta(days=i)).isoformat() for i in range((end-first).days+1)]
+    daily, hours = {}, {d:{} for d in days}
+    for groups in (['OpenDate.Typed'], ['OpenDate.Typed','HourOpen']):
+        for row in query_sales(first,end,ORG,token,groups,METRICS):
+            d = str(row['OpenDate.Typed'])[:10]
+            if d not in hours:
+                raise ValueError('date')
+            dest, key = daily, d
+            if len(groups)>1:
+                dest, key = hours[d], int(str(row['HourOpen']).split(':')[0])
+                if not 0<=key<24:
+                    raise ValueError('hour')
+            if key in dest:
+                raise ValueError('duplicate')
+            dest[key] = totals([row])
+    result = []
+    for d in days:
+        rev, count = daily[d]
+        buckets = [hours[d].get(i,(Decimal(0),0)) for i in range(24)]
+        amounts = [round(x[0],2) for x in buckets]
+        counts = [x[1] for x in buckets]
+        if sum(amounts)!=round(rev,2) or sum(counts)!=count or not hours[d]:
+            raise ValueError('hour reconciliation')
+        avg = float((rev/count).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)) if count else ''
+        result.append([d,float(round(rev,2)),count,avg,*map(float,amounts),*counts])
+    return result
+
+
+def sync_days(end, initial=False):
+    from urllib.parse import quote
+    from urllib.request import Request, urlopen
+    from datetime import date
+    epoch = date(2026,12,1)
+    first = end.replace(day=1)
+    start, stop = 2+(first-epoch).days, 2+(end-epoch).days
+    if not 2<=start<=stop<=4000:
+        raise ValueError('range')
+    sheet, access = sheet_access(write=True)
+    base = 'https://sheets.googleapis.com/v4/spreadsheets/'+sheet+'/values/'
+    def request(area, values=None):
+        url = base+quote("'iiko · Продажи'!"+area,safe='')
+        headers = {'Authorization':'Bearer '+access,'Content-Type':'application/json'}
+        if values is None:
+            req = Request(url+'?valueRenderOption=FORMULA',headers=headers)
+        else:
+            req = Request(url+'?valueInputOption=RAW&includeValuesInResponse=true&responseValueRenderOption=UNFORMATTED_VALUE',
+                          method='PUT',headers=headers,data=json.dumps({'values':values},allow_nan=False).encode())
+        with urlopen(req, timeout=12) as result:
+            return json.load(result)
+    if request('A1:D1').get('values')!=[['Дата iiko','Выручка, ₽','Чеки','Средний чек, ₽']]:
+        raise ValueError('header')
+    old = request(f'A{start}:AZ{stop}').get('values',[])
+    if initial and old:
+        return
+    if any(len(row)!=52 or row[0]!=(first+timedelta(days=i)).isoformat() for i,row in enumerate(old)):
+        raise ValueError('unexpected data')
+    if len(old)==end.day:
+        return
+    token = api(IIKO + '/api/v2/access_token', {
+        'appId': setting('IIKO_APP_ID'), 'clientSecret': setting('IIKO_CLIENT_SECRET'),
+        'apiKey': setting('IIKO_API_KEY')}, stage='iiko auth')['token']
+    values = sales_rows(first+timedelta(days=len(old)),end,token)
+    area = f'A{start+len(old)}:AZ{stop}'
+    if request(area).get('values') or request(area,values).get('updatedData',{}).get('values')!=values:
+        raise ValueError('write conflict')
+    print('Daily sales verified',end.isoformat(),len(values),flush=True)
+
+
+def safe_days(end,initial=False):
+    try:
+        sync_days(end,initial)
+    except Exception as exc:
+        print('Daily sales pending',type(exc).__name__,getattr(exc,'code',None),flush=True)
+
+
 def refresh_pnl():
     try:
         with sync_lock:
             end = datetime.now(MOSCOW).date()-timedelta(days=1)
             status = sync_month(end)
+            safe_days(end)
             print('P&L sync:', end.isoformat(), status, flush=True)
             return f'{status} · P&L по {end:%d.%m.%Y}. Отчёт /pnl {end:%m.%Y}'
     except Exception as exc:
@@ -713,8 +792,16 @@ def configure():
     print('Webhook configured', flush=True)
 
 
+# Bootstrap an empty sales tab only in the single deployed gunicorn worker.
+if __name__ == 'coffee_bot' and os.getenv('RENDER') and os.getenv('PNL_SHEET_ID'):
+    from threading import Thread
+    def bootstrap_days():
+        with sync_lock:
+            safe_days(datetime.now(MOSCOW).date()-timedelta(days=1),True)
+    Thread(target=bootstrap_days,daemon=True).start()
+
+
 if __name__ == '__main__':
     configure()
     os.execlp('gunicorn', 'gunicorn', '-b', '0.0.0.0:' + os.getenv('PORT', '10000'),
               '--workers', '1', '--threads', '4', '--timeout', '120', 'coffee_bot:app')
-
