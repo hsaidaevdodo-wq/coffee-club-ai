@@ -374,7 +374,7 @@ def sync_days(end, initial=False):
     print('Daily sales verified',end.isoformat(),len(values),flush=True)
 
 
-PAY_HEADER = ['Дата iiko','Выручка, ₽','Наличные, ₽','Карты, ₽','СБП, ₽','Онлайн, ₽','Безнал, ₽','К разбору, ₽','Типы оплат iiko, ₽']
+PAY_HEADER = ['Дата iiko','Выручка, ₽','Наличные, ₽','Карты и Сбербанк, ₽','СБП, ₽','Онлайн, ₽','Безнал, ₽','К разбору, ₽','Типы оплат iiko, ₽']
 
 
 def payment_rows(sales, rows):
@@ -393,8 +393,8 @@ def payment_rows(sales, rows):
         if not isinstance(name,str) or not name.strip() or name in day:
             raise ValueError('invalid tender')
         day[name] = cents(r['DishDiscountSumInt'])
-    names = (('наличные','наличные рубли','cash'),
-             ('банковские карты','банковская карта','карта','кредитные карты','credit card','эквайринг'),
+    names = (('наличные','наличные рубли','cash','приложение — наличные'),
+             ('банковские карты','банковская карта','карта','кредитные карты','credit card','эквайринг','bank cards','оплата сбербанк'),
              ('сбп','система быстрых платежей','оплата сбп'),
              ('онлайн','онлайн-оплата','оплата онлайн','онлайн оплата','интернет-эквайринг'))
     result = []
