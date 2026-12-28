@@ -374,11 +374,103 @@ def sync_days(end, initial=False):
     print('Daily sales verified',end.isoformat(),len(values),flush=True)
 
 
+PAY_HEADER = ['Дата iiko','Выручка, ₽','Наличные, ₽','Карты, ₽','СБП, ₽','Онлайн, ₽','Безнал, ₽','К разбору, ₽','Типы оплат iiko, ₽']
+
+
+def payment_rows(sales, rows):
+    from decimal import Decimal
+    def cents(v):
+        if type(v) not in (int,float,Decimal):
+            raise ValueError('missing payment')
+        n = Decimal(str(v))*100
+        if not n.is_finite() or n != n.to_integral_value():
+            raise ValueError('invalid amount')
+        return int(n)
+    groups = {r[0]:{} for r in sales}
+    for r in rows:
+        day = groups[str(r['OpenDate.Typed'])[:10]]
+        name = r['PayTypes']
+        if not isinstance(name,str) or not name.strip() or name in day:
+            raise ValueError('invalid tender')
+        day[name] = cents(r['DishDiscountSumInt'])
+    names = (('наличные','наличные рубли','cash'),
+             ('банковские карты','банковская карта','карта','кредитные карты','credit card','эквайринг'),
+             ('сбп','система быстрых платежей','оплата сбп'),
+             ('онлайн','онлайн-оплата','оплата онлайн','онлайн оплата','интернет-эквайринг'))
+    result = []
+    for d, revenue, *_ in sales:
+        day = groups[d]
+        if not day or sum(day.values()) != cents(revenue):
+            raise ValueError('payment reconciliation')
+        buckets = [0]*5
+        unknown = False
+        for label, amount in day.items():
+            key = ' '.join(label.casefold().split())
+            idx = next((i for i,labels in enumerate(names) if key in labels),4)
+            buckets[idx] += amount
+            unknown |= idx == 4
+        detail = json.dumps({k:v/100 for k,v in sorted(day.items())},ensure_ascii=False)
+        result.append([d,revenue,*(v/100 for v in buckets[:4]),sum(buckets[1:4])/100,
+                       buckets[4]/100 if unknown else '',detail])
+    return result
+
+
+def sync_payments(end):
+    from urllib.parse import quote
+    from urllib.request import Request, urlopen
+    from datetime import date
+    epoch = date(2026,12,1)
+    first = end.replace(day=1)
+    start, stop = 2+(first-epoch).days, 2+(end-epoch).days
+    if not 2<=start<=stop<=4000:
+        raise ValueError('range')
+    sheet, access = sheet_access(write=True)
+    base = 'https://sheets.googleapis.com/v4/spreadsheets/'+sheet+'/values/'
+    def request(area, values=None):
+        url = base+quote(area,safe='')
+        headers = {'Authorization':'Bearer '+access,'Content-Type':'application/json'}
+        if values is None:
+            req = Request(url+'?valueRenderOption=FORMULA',headers=headers)
+        else:
+            req = Request(url+'?valueInputOption=RAW&includeValuesInResponse=true&responseValueRenderOption=UNFORMATTED_VALUE',
+                          method='PUT',headers=headers,data=json.dumps({'values':values},allow_nan=False).encode())
+        with urlopen(req, timeout=12) as result:
+            return json.load(result)
+    from coffee_club_report import query_sales
+    def grid(area):
+        return request(area).get('values',[])
+    tab = "'iiko · Оплаты'!"
+    if grid(tab+'A1:I1') != [PAY_HEADER]:
+        raise ValueError('payment header')
+    sales_area = f"'iiko · Продажи'!A{start}:B{stop}"
+    sales = grid(sales_area)
+    old = grid(tab+f'A{start}:I{stop}')
+    if any(len(r)!=2 or r[0]!=(first+timedelta(days=i)).isoformat() for i,r in enumerate(sales)) or len(old)>len(sales) or any(len(r)!=9 or r[:2]!=sales[i] for i,r in enumerate(old)):
+        raise ValueError('payment conflict')
+    if len(old)==len(sales):
+        return
+    token = api(IIKO + '/api/v2/access_token', {
+        'appId': setting('IIKO_APP_ID'), 'clientSecret': setting('IIKO_CLIENT_SECRET'),
+        'apiKey': setting('IIKO_API_KEY')}, stage='iiko auth')['token']
+    rows = query_sales(first+timedelta(days=len(old)),first+timedelta(days=len(sales)-1),ORG,token,
+                       ['OpenDate.Typed','PayTypes'],['DishDiscountSumInt'])
+    values = payment_rows(sales[len(old):], rows)
+    area = tab+f'A{start+len(old)}:I{start+len(sales)-1}'
+    if grid(sales_area)!=sales or grid(area) or request(area,values).get('updatedData',{}).get('values')!=values or grid(area)!=values:
+        raise ValueError('payment write')
+    print('Payments verified',sales[-1][0],flush=True)
+
+
 def safe_days(end,initial=False):
     try:
         sync_days(end,initial)
     except Exception as exc:
         print('Daily sales pending',type(exc).__name__,getattr(exc,'code',None),flush=True)
+
+    try:
+        sync_payments(end)
+    except Exception as exc:
+        print('Payments pending',type(exc).__name__,getattr(exc,'code',None),flush=True)
 
 
 def refresh_pnl():
